@@ -51,6 +51,7 @@ const RESUME_GAP: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub(crate) struct Native {
+    pub(super) wallpaper: bool,
     phase: Phase,
     pipe: Option<Arc<Pipe>>,
     /// Seeks issued; the decoder's pictures carry the one they belong to.
@@ -255,6 +256,7 @@ impl Native {
     fn open(&mut self, shared: &Arc<Shared>, c: &Control, at: f64, exact: bool) {
         let weak = Arc::downgrade(shared);
         let job = Job {
+            wallpaper: self.wallpaper,
             source: shared.source.clone(),
             kind: shared.kind,
             // Picture times count on through loops; the clip starts at its own time.

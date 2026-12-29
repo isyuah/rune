@@ -1,0 +1,1 @@
+- Use `Player::wallpaper` for silent looping backgrounds with a shorter Windows decoder queue and bounded NV12 texture residency.

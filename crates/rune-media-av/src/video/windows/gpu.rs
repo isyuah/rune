@@ -172,6 +172,7 @@ fn pack_nv12_into(scratch: &mut Vec<u8>, y: &[u8], uv: &[u8]) {
 pub(super) struct Ring {
     device: Arc<Device>,
     slots: Vec<Slot>,
+    limit: usize,
     fences: Arc<VideoFences>,
     ready: ID3D11Fence,
     value: u64,
@@ -201,7 +202,8 @@ impl Ring {
         same
     }
 
-    pub(super) fn new(device: Arc<Device>, picture: &Picture) -> Result<Self, String> {
+    pub(super) fn new(device: Arc<Device>, picture: &Picture, wallpaper: bool) -> Result<Self, String> {
+        let limit = if wallpaper { 3 } else { RING };
         let shared = rune_gpu::d3d11_interop::create_shared_fence(&device.d3d12, &device.device5)?;
         // SAFETY: plain non-shared D3D12 fence on Rune's live device.
         let release: ID3D12Fence = unsafe { device.d3d12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
@@ -209,7 +211,8 @@ impl Ring {
         let fences = Arc::new(VideoFences { ready: shared.d3d12, release });
         Ok(Self {
             device,
-            slots: Vec::with_capacity(RING),
+            slots: Vec::with_capacity(limit),
+            limit,
             fences,
             ready: shared.d3d11,
             value: 0,
@@ -220,7 +223,7 @@ impl Ring {
 
     /// Whether a picture could be written now: a slot is free, or there's room for another.
     pub(super) fn free(&self) -> bool {
-        self.slots.len() < RING || self.reusable().is_some()
+        self.slots.len() < self.limit || self.reusable().is_some()
     }
 
     /// A slot no picture on screen, in a queue or in flight on the GPU uses.
@@ -236,7 +239,7 @@ impl Ring {
         if let Some(i) = self.reusable() {
             return Ok(Some(i));
         }
-        if self.slots.len() == RING {
+        if self.slots.len() == self.limit {
             return Ok(None);
         }
         let (_, _, w, h) = self.crop;

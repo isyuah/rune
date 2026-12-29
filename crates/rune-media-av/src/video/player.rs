@@ -150,6 +150,16 @@ impl Player {
     pub fn video_only(source: impl Into<MediaSource>) -> Self {
         Self::create(source.into(), Kind::Video, Vec::new(), true)
     }
+    /// Silent looping background. On Windows this uses a shallow queue and skips audio negotiation.
+    pub fn wallpaper(source: impl Into<MediaSource>) -> Self {
+        let player = Self::video_only(source);
+        #[cfg(all(windows, feature = "windows-media"))]
+        {
+            lock(&player.shared.native).wallpaper = true;
+        }
+        player.set_looping(true);
+        player
+    }
     /// An audio clip (mp3, m4a/AAC, wav, aiff, flac; Ogg Vorbis, Ogg Opus and WebM Opus with
     /// the default `ogg-audio` feature) from a path or URL, unmuted. It plays without any
     /// element, draws nothing and pulls no frames.

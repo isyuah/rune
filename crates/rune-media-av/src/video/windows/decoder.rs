@@ -72,6 +72,7 @@ pub(super) fn layer_due(initial: Anchor, current: Option<Anchor>, pts: f64) -> O
 
 /// What a decoder starts with.
 pub(super) struct Job {
+    pub wallpaper: bool,
     pub source: MediaSource,
     pub kind: Kind,
     /// Clip seconds to start at, whether that start is exact (vs keyframe-only), and that
@@ -264,14 +265,14 @@ impl Decoder {
             // Software decoding still uploads its pictures from this thread, not the UI's.
             let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
             let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
-            (device, mf::open(lib, source.take()?, job.kind, decode, true)?, t_device, t_source)
+            (device, mf::open(lib, source.take()?, job.kind, decode, !job.wallpaper)?, t_device, t_source)
         };
         let t_reader = us(t0);
         let duration = opened.duration;
         let picture = opened.picture;
         let awaiting_gpu = !software && device.is_none() && picture.is_some() && crate::native_surface::windows::presenting_device().is_none();
         let ring = match (&device, &picture) {
-            (Some(device), Some(picture)) => Some(Ring::new(device.clone(), picture)?),
+            (Some(device), Some(picture)) => Some(Ring::new(device.clone(), picture, job.wallpaper)?),
             _ => None,
         };
         let hardware = false;
@@ -448,7 +449,9 @@ impl Decoder {
                         s = pipe.lock();
                         continue;
                     }
-                    let room = s.frames.len() < AHEAD;
+                    // The compositor retains its presented frame until the next one is ready.
+                    let ahead = if job.wallpaper { 1 + usize::from(self.layer.is_some()) } else { AHEAD };
+                    let room = s.frames.len() < ahead;
                     let texture = self.ring.as_ref().is_none_or(Ring::free);
                     let (sound, sound_full, muted_due) = if self.output.is_some() {
                         let full = self.audio_queue.as_ref().is_some_and(Queue::full);
