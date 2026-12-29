@@ -1,0 +1,1 @@
+- Windows video wallpapers avoid an extra window redraw when the playback clock is already scheduled to show the next decoded frame.

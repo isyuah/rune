@@ -245,7 +245,7 @@ impl Native {
                     if let Some(pipe) = &self.pipe {
                         // Synchronize with `pipe.lock()` so a concurrent `pipe.wait()` cannot
                         // miss start/resume/pause/rate transitions while a format drain is staged.
-                        drop(pipe.lock());
+                        pipe.lock().surface_wake = None;
                         pipe.poke();
                     }
                 }
@@ -661,10 +661,16 @@ impl Native {
         let shown = self.shown.unwrap_or(clock.pos);
         let generation = self.seeks.current().0;
         let (next_frame, video_ended, ended, audio_end) = self.pipe.as_ref().map_or((None, false, false, None), |p| {
-            let inbox = p.lock();
+            let mut inbox = p.lock();
+            let video_ended = inbox.eos.is_video_ended(generation);
+            let next = inbox.frames.front().map(|f| f.pts);
+            // Publish the fallback deadline under the same lock that saw an empty queue.
+            inbox.surface_wake = (self.wallpaper && self.screen == Screen::Surface && self.shown.is_some()
+                && next.is_none() && !video_ended && clock.when(shown + frame) > now)
+                .then_some((generation, shown + frame));
             (
-                inbox.frames.front().map(|f| f.pts),
-                inbox.eos.is_video_ended(generation),
+                next,
+                video_ended,
                 inbox.eos.is_ended(generation),
                 inbox.eos.audio_end(generation),
             )

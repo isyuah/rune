@@ -38,6 +38,8 @@ pub(super) struct Inbox {
     pub touched: Option<Instant>,
     pub news: Vec<News>,
     pub frames: VecDeque<Decoded>,
+    /// The surface already requested a wake at this (seek generation, media time).
+    pub surface_wake: Option<(u32, f64)>,
     /// End-of-stream status for the current seek generation (open, video-only EOS, or clip EOS
     /// with optional trailing audio drain time).
     pub eos: EosPhase,
@@ -86,6 +88,7 @@ impl Inbox {
     /// Drops the pictures of seeks before `generation`, then takes the one `pick` asks for.
     /// What it drops goes to `unread`.
     pub(super) fn take(&mut self, generation: u32, pick: Pick) -> Option<Decoded> {
+        self.surface_wake = None;
         while self.frames.front().is_some_and(|f| f.generation != generation) {
             self.unread.extend(self.frames.pop_front());
         }
@@ -105,16 +108,21 @@ impl Inbox {
     /// A seek lands: its pictures replace the queue's, which go to `unread`, and EOS and
     /// stale layer presentation state reset atomically.
     pub(super) fn flush(&mut self) {
+        self.surface_wake = None;
         self.unread.extend(self.frames.drain(..));
         step_eos(&mut self.eos, EosEvent::Reset);
         step_layer(&mut self.layer, LayerEvent::Flush);
     }
 
-    /// Queues a decoded picture; true when the queue was empty.
+    /// Returns true if the window needs a wake. A one-picture wallpaper queue empties on
+    /// every frame. Wake early only for a shorter frame (allow for MF's 100 ns ticks).
     pub(super) fn push(&mut self, decoded: Decoded) -> bool {
-        let was_empty = self.frames.is_empty();
+        let scheduled = self.surface_wake.take().is_some_and(|(generation, due)| {
+            generation == decoded.generation && decoded.pts + 1e-6 >= due
+        });
+        let wake = self.frames.is_empty() && !scheduled;
         self.frames.push_back(decoded);
-        was_empty
+        wake
     }
 
     /// Keeps only the newest picture; the others go to `unread`: the layer showed them, so the

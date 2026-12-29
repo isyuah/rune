@@ -131,6 +131,23 @@ impl Rig {
     }
 }
 
+#[test]
+fn only_a_scheduled_wallpaper_picture_can_skip_the_decoder_wake() {
+    for (wallpaper, offset, wake) in [(true, FRAME, false), (true, FRAME / 2.0, true), (false, FRAME, true)] {
+        let rig = rig();
+        let start = rune_core::time::now();
+        rig.native().wallpaper = wallpaper;
+        rig.plays_from_two(start);
+        let due = rig.native().next(&rig.player.shared.ctl.lock().unwrap(), start);
+        assert_eq!(due, (true, Some(start + Duration::from_secs_f64(FRAME))));
+        let frame = picture(rig.generation(), 2.0 + offset);
+        let requested = rig.pipe.lock().push(frame);
+        assert_eq!(requested, wake);
+        rig.show(start + Duration::from_millis(35));
+        assert_eq!(rig.native().shown, Some(2.0 + offset));
+    }
+}
+
 const SIZE: (u32, u32) = (2, 2);
 
 /// A decoded picture whose luma says its time, in tenths of a second.
