@@ -173,6 +173,10 @@ impl Pipe {
         }
         Ok(inbox)
     }
+    /// A paused wallpaper has no next presentation deadline.
+    pub(super) fn wait_for_change<'a>(&self, inbox: MutexGuard<'a, Inbox>) -> MutexGuard<'a, Inbox> {
+        self.wake.wait(inbox).unwrap_or_else(|e| e.into_inner())
+    }
     /// The decoder sleeps until it's poked or `patience` passes.
     pub(super) fn wait<'a>(&self, inbox: MutexGuard<'a, Inbox>, patience: Duration) -> MutexGuard<'a, Inbox> {
         self.wake.wait_timeout(inbox, patience).unwrap_or_else(|e| e.into_inner()).0
