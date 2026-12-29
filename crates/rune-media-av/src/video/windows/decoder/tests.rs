@@ -317,13 +317,10 @@ fn a_real_clips_sound_reads_a_second_ahead_of_its_pictures_stream_by_stream() {
     assert!((1.0..1.1).contains(&next.time), "{}", next.time);
 }
 
-#[test]
-fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
-    // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
-    let _com = ComGuard::enter();
+fn silent_video(wallpaper: bool) -> Decoder {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let job = Job {
-        wallpaper: false,
+        wallpaper,
         source: MediaSource::File(path),
         kind: Kind::Video,
         start: 0.0,
@@ -336,7 +333,23 @@ fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
         clock: Arc::new(audio::Clock::default()),
         started: rune_core::time::now(),
     };
-    let d = Decoder::open(&job).unwrap();
+    Decoder::open(&job).unwrap()
+}
+
+#[test]
+fn wallpaper_reads_pictures_without_selecting_the_clips_audio_track() {
+    let _com = ComGuard::enter();
+    let mut d = silent_video(true);
+    assert!(d.output.is_none() && !d.audio.is_present());
+    let index = d.video.index().unwrap();
+    let first = mf::read(&mut d.reader, index).unwrap();
+    assert!(first.sample.is_some() && first.time < 0.1);
+}
+
+#[test]
+fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
+    let _com = ComGuard::enter();
+    let d = silent_video(false);
     // Muted: no WASAPI output opened (matching Chrome's suspended real sink).
     assert!(d.output.is_none());
     // Audio stream stays selected so unmuting mid-clip does not restart from 0.

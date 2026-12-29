@@ -264,7 +264,7 @@ impl Decoder {
             rune_core::marks::mark("video.device");
             // Software decoding still uploads its pictures from this thread, not the UI's.
             let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
-            let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
+            let decode = manager.map_or(Decode::Cpu, |manager| Decode::Gpu { manager, low_latency: job.wallpaper });
             (device, mf::open(lib, source.take()?, job.kind, decode, !job.wallpaper)?, t_device, t_source)
         };
         let t_reader = us(t0);

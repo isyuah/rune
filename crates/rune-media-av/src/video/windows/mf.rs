@@ -267,7 +267,7 @@ pub(super) struct Reader {
     /// Released before `source` is shut down in `Drop`.
     reader: Option<IMFSourceReader>,
     source: IMFMediaSource,
-    manager: Option<IMFDXGIDeviceManager>,
+    decode: Decode,
     video: Option<u32>,
     audio: Option<u32>,
     state: ReaderState,
@@ -303,8 +303,7 @@ impl Reader {
     fn rebuild(&mut self) -> Result<(), String> {
         // Release the old reader (and its `msmpeg2vdec.dll` instance) before creating a new one.
         self.reader = None;
-        let decode = self.manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
-        let reader = build_reader(self.lib, &self.source, decode, self.video, self.audio)?;
+        let reader = build_reader(self.lib, &self.source, &self.decode, self.video, self.audio)?;
         self.reader = Some(reader);
         Ok(())
     }
@@ -333,20 +332,25 @@ pub(super) struct Opened {
 }
 
 /// How the reader decodes.
-pub(super) enum Decode<'a> {
+pub(super) enum Decode {
     /// Into D3D11 textures on the manager's device, with hardware decoders where the GPU has one.
-    Gpu(&'a IMFDXGIDeviceManager),
+    Gpu { manager: IMFDXGIDeviceManager, low_latency: bool },
     /// Into system memory with software decoders.
     Cpu,
 }
 
-pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: Decode<'_>) -> Result<IMFSourceReader, String> {
+pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: &Decode) -> Result<IMFSourceReader, String> {
     let attributes = lib.attributes(5)?;
     // SAFETY: plain attribute writes on an object this thread owns.
     unsafe {
-        if let Decode::Gpu(manager) = decode {
+        if let Decode::Gpu { manager, low_latency } = decode {
             attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager).map_err(mf_message)?;
             attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(mf_message)?;
+            // A silent wallpaper needs no A/V sync buffer. Ask the source reader to limit
+            // decoder buffering as well as the application's own picture queue.
+            if *low_latency {
+                attributes.SetUINT32(&MF_LOW_LATENCY, 1).map_err(mf_message)?;
+            }
         }
         // Converts a decoder's other output (P010, YUY2, interlaced) to progressive NV12.
         attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(mf_message)?;
@@ -360,7 +364,7 @@ pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: 
 fn build_reader(
     lib: &Library,
     source: &IMFMediaSource,
-    decode: Decode<'_>,
+    decode: &Decode,
     video: Option<u32>,
     audio: Option<u32>,
 ) -> Result<IMFSourceReader, String> {
@@ -386,11 +390,7 @@ fn build_reader(
 /// Reads `source` and sets up the streams `kind` plays: for video the first video stream as
 /// NV12 and, when `audio`, the first audio stream as float; for audio only the audio stream.
 /// Takes ownership of `source` and shuts it down when the returned `Reader` drops (or on error).
-pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, decode: Decode<'_>, audio: bool) -> Result<Opened, String> {
-    let manager = match decode {
-        Decode::Gpu(m) => Some(m.clone()),
-        Decode::Cpu => None,
-    };
+pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, decode: Decode, audio: bool) -> Result<Opened, String> {
     struct Setup {
         raw: IMFSourceReader,
         video: Option<u32>,
@@ -401,7 +401,7 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
         duration: f64,
     }
     let setup = (|| -> Result<Setup, String> {
-        let reader = create_raw_reader(lib, &source, decode)?;
+        let reader = create_raw_reader(lib, &source, &decode)?;
         // SAFETY: stream selection and type negotiation on the reader this thread made.
         unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
@@ -442,7 +442,7 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
                 lib,
                 reader: Some(raw),
                 source,
-                manager,
+                decode,
                 video,
                 audio,
                 state: ReaderState::Fresh,

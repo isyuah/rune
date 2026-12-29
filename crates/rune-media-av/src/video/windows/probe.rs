@@ -35,7 +35,7 @@ pub(in crate::video) fn probe_info(source: &MediaSource, headers: &[(String, Str
     let _com = ComGuard::init_mta()?;
     let lib = mf::library()?;
     let media_source = SourceGuard(lib.resolve(&target)?);
-    let reader = mf::create_raw_reader(lib, &media_source.0, Decode::Cpu)?;
+    let reader = mf::create_raw_reader(lib, &media_source.0, &Decode::Cpu)?;
     // SAFETY: `reader` is a live `IMFSourceReader` uniquely owned by this thread.
     let (video, audio) = unsafe {
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();

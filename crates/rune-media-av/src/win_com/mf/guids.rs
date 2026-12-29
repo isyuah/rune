@@ -48,6 +48,8 @@ pub(crate) const MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING: Guid =
     Guid::from_u128(0xfb394f3d_ccf1_42ee_bbb3_f9b845d5681d);
 pub(crate) const MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING: Guid =
     Guid::from_u128(0x0f81da2c_b537_4672_a8b2_a681b17307a3);
+pub(crate) const MF_LOW_LATENCY: Guid =
+    Guid::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 pub(crate) const MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS: Guid =
     Guid::from_u128(0xa634a91c_822b_41b9_a494_4de4643612b0);
 pub(crate) const MFT_CATEGORY_VIDEO_DECODER: Guid =
