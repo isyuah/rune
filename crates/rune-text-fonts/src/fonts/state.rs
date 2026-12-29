@@ -173,6 +173,8 @@ pub struct FontState {
     pub pending_installed: HashSet<String>,
     /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
     pub installed_lists: HashSet<String>,
+    #[cfg(windows)]
+    pub(crate) requested_styles: FxHashMap<String, HashSet<(i32, bool)>>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub installed_list_parses: u32,
     pub fonts_gauge: procwatch::Lease,
@@ -267,6 +269,8 @@ impl FontState {
             installed: Default::default(),
             pending_installed: Default::default(),
             installed_lists: Default::default(),
+            #[cfg(windows)]
+            requested_styles: Default::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             installed_list_parses: 0,
             fonts_gauge: procwatch::Lease::empty(&super::FONTS_GAUGE),

@@ -188,6 +188,8 @@ pub enum FallbackJob {
     SystemMono,
     #[cfg(target_vendor = "apple")]
     SlotFallback,
+    #[cfg(windows)]
+    InstalledStyle { name: String, weight: i32, italic: bool },
     InstalledFamily { name: String },
 }
 
@@ -239,6 +241,8 @@ pub enum FallbackResult {
     SystemMono { preferred_family: Option<String>, entries: Vec<PreloadedFont> },
     #[cfg(target_vendor = "apple")]
     SlotFallback { entries: Vec<PreloadedFont> },
+    #[cfg(windows)]
+    InstalledStyle { entries: Vec<PreloadedFont> },
     InstalledFamily { name: String, entries: Vec<PreloadedFont> },
 }
 /// Uninhabited browser `wasm32` stub so untouched `pending::Inbox` compiles without payload variants.
@@ -402,6 +406,8 @@ impl AsyncFallbacks {
                 .clear_pending(res.windows_segoe_styles, res.windows_text_symbols_checked),
             #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
             FallbackResult::Cjk(_) | FallbackResult::MissingChars(_) => {}
+            #[cfg(windows)]
+            FallbackResult::InstalledStyle { .. } => {}
             FallbackResult::InstalledFamily { .. } => {}
         }
     }
@@ -627,8 +633,13 @@ fn run_job(job: FallbackJob) -> FallbackResult {
         FallbackJob::SlotFallback => FallbackResult::SlotFallback {
             entries: blobs::preload_paths(platform::family_files(super::SLOT_FALLBACK_FAMILIES)),
         },
+        #[cfg(windows)]
+        FallbackJob::InstalledStyle { name, weight, italic } => {
+            let entries = super::installed_styles::preload(&name, weight, italic);
+            FallbackResult::InstalledStyle { entries }
+        }
         FallbackJob::InstalledFamily { name } => {
-            let entries = blobs::preload_paths(platform::family_files(&[name.as_str()]));
+            let entries = blobs::preload_paths(super::initial_files(&name));
             FallbackResult::InstalledFamily { name, entries }
         }
     }
@@ -773,6 +784,11 @@ impl FontState {
             FallbackResult::SlotFallback { entries } => {
                 self.finish_slot_fallback(FontSource::Preloaded(entries))
                     || self.font_files.len() > files_before
+            }
+            #[cfg(windows)]
+            FallbackResult::InstalledStyle { entries } => {
+                self.load_preloaded_fonts(entries);
+                self.font_files.len() > files_before
             }
             FallbackResult::InstalledFamily { name, entries } => {
                 self.clear_pending_installed(&name);

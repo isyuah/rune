@@ -97,6 +97,11 @@ impl TextSystem {
         {
             return l;
         }
+        #[cfg(windows)]
+        {
+            self.font_state.request_installed_styles((&self.sans, &self.mono), style, spans, span_styles);
+            self.flush_font_effects();
+        }
         self.shaped += 1;
         rune_core::marks::add("text.shaped", 1);
         let _shape_ns = rune_core::marks::Timed::start("text.shape_ns", true);

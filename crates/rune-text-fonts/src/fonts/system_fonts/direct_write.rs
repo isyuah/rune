@@ -247,6 +247,10 @@ pub fn family_files(names: &[&str]) -> Vec<PathBuf> {
 }
 
 pub fn default_face_path_and_index(name: &str) -> Option<(PathBuf, u32)> {
+    matching_face(name, DWRITE_FONT_WEIGHT_NORMAL, false)
+}
+
+pub(super) fn matching_face(name: &str, weight: i32, italic: bool) -> Option<(PathBuf, u32)> {
     with_dw(|dw| {
         let dw = dw?;
         let query = to_wide(name);
@@ -254,7 +258,7 @@ pub fn default_face_path_and_index(name: &str) -> Option<(PathBuf, u32)> {
         // read immutable system font metadata without retaining raw pointers beyond the call.
         unsafe {
             let family = find_family(dw, &query)?;
-            let font = pick_default_font(&family)?;
+            let font = pick_font(&family, weight, italic)?;
             let face_ref = get_font_face_ref(&font)?;
             let path = path_of(&face_ref)?;
             Some((path, (face_ref.vtbl().GetFontFaceIndex)(face_ref.as_raw())))
@@ -269,17 +273,19 @@ pub fn default_face(name: &str) -> Option<super::installed::FamilyFace> {
     Some(super::installed::FamilyFace::from_path(path, index))
 }
 
-/// Picks the family's regular upright normal-stretch face, preferring non-simulated faces over
+/// Picks the requested normal-stretch face, preferring non-simulated faces over
 /// DirectWrite-synthesized bold/oblique faces, and falling back to the matched or first face.
-unsafe fn pick_default_font(family: &ComPtr<IDWriteFontFamily1>) -> Option<ComPtr<IDWriteFont3>> {
+unsafe fn pick_font(family: &ComPtr<IDWriteFontFamily1>, weight: i32, italic: bool) -> Option<ComPtr<IDWriteFont3>> {
+    const ITALIC: DWRITE_FONT_STYLE = 2;
+    let requested = if italic { ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
     // SAFETY: `family` is a live `IDWriteFontFamily1`; queried strictly within `GetFontCount()`.
     unsafe {
         let mut raw_matched = ptr::null_mut();
         let hr = (family.vtbl().base.GetFirstMatchingFont)(
             family.as_raw(),
-            DWRITE_FONT_WEIGHT_NORMAL,
+            weight,
             DWRITE_FONT_STRETCH_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
+            requested,
             &mut raw_matched,
         );
         let matched = hr
@@ -301,12 +307,12 @@ unsafe fn pick_default_font(family: &ComPtr<IDWriteFontFamily1>) -> Option<ComPt
                 continue;
             }
             let style_rank = match (f_vtbl.GetStyle)(font.as_raw()) {
-                DWRITE_FONT_STYLE_NORMAL => 0u8,
+                style if style == requested => 0u8,
                 DWRITE_FONT_STYLE_OBLIQUE => 1,
                 _ => 2,
             };
             let stretch_dist = (f_vtbl.GetStretch)(font.as_raw()).abs_diff(DWRITE_FONT_STRETCH_NORMAL);
-            let weight_dist = (f_vtbl.GetWeight)(font.as_raw()).abs_diff(DWRITE_FONT_WEIGHT_NORMAL);
+            let weight_dist = (f_vtbl.GetWeight)(font.as_raw()).abs_diff(weight);
             let rank = (style_rank, stretch_dist, weight_dist);
             if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
                 best = Some((rank, font));

@@ -3,6 +3,26 @@
 use super::{DW_SLOT, family_files, rest};
 
 #[test]
+fn installed_custom_faces_follow_weight_and_style() {
+    let name = "Maple Mono NF CN";
+    let files = family_files(&[name]);
+    if files.len() != 16 { return; }
+    let regular = super::default_face_path_and_index(name).unwrap().0;
+    assert_eq!(super::super::initial_files(name), vec![regular.clone()]);
+    let bold = super::matching_face(name, 700, false).unwrap().0;
+    let italic = super::matching_face(name, 400, true).unwrap().0;
+    assert_ne!(regular, bold);
+    assert_ne!(regular, italic);
+    assert_ne!(italic, bold);
+    for (path, weight, italic) in [(regular, 400., false), (bold, 700., false), (italic, 400., true)] {
+        let blob = super::super::mmap::load_file(&path).unwrap();
+        let faces = crate::fonts::collection::scan::probe_faces_meta(blob.data()).unwrap();
+        assert_eq!(faces[0].3.value(), weight);
+        assert_eq!(faces[0].2 == crate::fonts::locale::FontStyle::Italic, italic);
+    }
+}
+
+#[test]
 fn rest_releases_thread_local_direct_write_slot_and_repopulates_lazily() {
     let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     std::thread::spawn(|| {

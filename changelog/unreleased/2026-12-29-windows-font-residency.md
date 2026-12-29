@@ -1,0 +1,1 @@
+- Windows resolves installed user fonts by style on demand and retains read-only mappings under a write-excluding file lease.

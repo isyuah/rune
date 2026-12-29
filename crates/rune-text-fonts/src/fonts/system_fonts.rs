@@ -557,6 +557,20 @@ pub fn installed_family_files(name: &str) -> Vec<std::path::PathBuf> {
     platform::family_files(&[name])
 }
 
+#[cfg(windows)]
+mod installed_styles;
+
+/// Initial selection in both synchronous and worker-backed text systems.
+fn initial_files(name: &str) -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    if let Some((path, _)) = direct_write::default_face_path_and_index(name)
+        && !path.starts_with(windows_fast_path::fonts_dir())
+    {
+        return vec![path];
+    }
+    installed_family_files(name)
+}
+
 /// The files of the fonts the platform falls back to for `chars` in `locale` (a BCP 47 tag),
 /// using CoreText on Apple platforms, DirectWrite on Windows, fontconfig on Linux/BSD, and
 /// `font_fallback.xml` / `fonts.xml` on Android. Returns an empty `Vec` when system fonts are

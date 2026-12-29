@@ -74,6 +74,8 @@ pub fn empty_fallback_result(job: &FallbackJob) -> FallbackResult {
         FallbackJob::SystemMono => FallbackResult::SystemMono { preferred_family: None, entries: Vec::new() },
         #[cfg(target_vendor = "apple")]
         FallbackJob::SlotFallback => FallbackResult::SlotFallback { entries: Vec::new() },
+        #[cfg(windows)]
+        FallbackJob::InstalledStyle { .. } => FallbackResult::InstalledStyle { entries: Vec::new() },
         FallbackJob::InstalledFamily { name } => FallbackResult::InstalledFamily { name: name.clone(), entries: Vec::new() },
     }
 }
@@ -771,7 +773,7 @@ impl FontState {
                     }
                     continue;
                 }
-                let files = super::installed_family_files(&name);
+                let files = super::initial_files(&name);
                 changed |= self.finish_installed_family(&name, FontSource::Paths(files)).1;
             }
         }

@@ -1,5 +1,21 @@
 use std::path::Path;
 
+#[cfg(windows)]
+#[test]
+fn windows_user_font_lease_excludes_writers_and_releases_on_last_drop() {
+    let path = std::env::temp_dir().join(format!("rune-lease-{}.ttf", std::process::id()));
+    std::fs::write(&path, vec![7; 32768]).unwrap();
+    let writer = || std::fs::OpenOptions::new().write(true).open(&path);
+    let lease = super::map_user_font(&path).unwrap();
+    assert!(writer().is_err());
+    assert_eq!(lease.data()[32767], 7);
+    drop(lease);
+    let handle = writer().unwrap();
+    assert!(super::map_user_font(&path).is_none());
+    drop(handle);
+    std::fs::remove_file(path).unwrap();
+}
+
 use super::{
     UnixFontPathKind, classify_unix_font_path, is_immutable_apple_font_path,
     is_immutable_system_font_path, is_immutable_unix_font_meta, is_root_readonly_store_meta,

@@ -1,6 +1,6 @@
 //! First-party read-only OS font file loader (`mmap` on Unix, `MapViewOfFile` on Windows for
 //! canonical immutable OS system font directories; bounded owned read for small `< 16 KiB` files
-//! and any user-writable / mutable paths). Replaces `fontique::SourceCache` + `memmap2`.
+//! and mutable paths). Windows also supports write-excluded per-user font mappings.
 
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -517,10 +517,16 @@ fn map_or_read_bounded(file: &std::fs::File, len: usize, allow_mmap: bool) -> Op
 #[cfg(not(target_arch = "wasm32"))]
 fn load_opened_regular(file: &std::fs::File, path: &Path, meta: &std::fs::Metadata) -> Option<FontBlob> {
     let len = checked_font_file_len(meta.len())?;
-    let allow_mmap = meta.len() >= MMAP_THRESHOLD
-        && canonical_path_of_file(file, path, meta)
-            .as_deref()
-            .is_some_and(|canonical| is_immutable_canonical_system_font(canonical, meta));
+    if meta.len() < MMAP_THRESHOLD { return read_bounded(file, len); }
+    let canonical = canonical_path_of_file(file, path, meta);
+    #[cfg(windows)]
+    if let Some(path) = canonical.as_deref()
+        && path.parent().is_some_and(|p| p.ends_with("Microsoft/Windows/Fonts"))
+        && let Some(blob) = map_user_font(path)
+    {
+        return Some(blob);
+    }
+    let allow_mmap = canonical.as_deref().is_some_and(|p| is_immutable_canonical_system_font(p, meta));
     map_or_read_bounded(file, len, allow_mmap)
 }
 
@@ -552,7 +558,7 @@ fn load_via_canonical_fallback(path: &Path) -> Option<FontBlob> {
 /// Files `>= 16 KiB` resolve their canonical path from the live handle (`GetFinalPathNameByHandleW`
 /// on Windows, `F_GETPATH` on Apple, `/proc/self/fd` with `(st_dev, st_ino)` fallback on
 /// Linux/Android, and `(st_dev, st_ino)`-verified canonicalization on other Unix) and map read-only
-/// only inside immutable OS system font directories. Final-component symlinks and Windows reparse
+/// inside immutable OS directories or write-excluded Windows user fonts. Symlinks and Windows reparse
 /// points retry via [`load_via_canonical_fallback`] (relying on the OS-owned-directory invariant
 /// without re-checking `nlink()`); direct opens already unlinked in their metadata snapshot, as
 /// well as mutable or unmappable files, copy into bounded owned memory to avoid concurrent-truncation SIGBUS.
@@ -647,7 +653,27 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
 }
 
 #[cfg(windows)]
+fn map_user_font(path: &Path) -> Option<FontBlob> {
+    use rune_win32::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Deny writes, including pre-existing writable sections. Allow atomic replacement by an installer.
+    let file = std::fs::OpenOptions::new().read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !is_regular_non_reparse(&meta) { return None; }
+    let len = checked_font_file_len(meta.len())?;
+    map_windows(file, len)
+}
+
+#[cfg(windows)]
 fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
+    map_windows(file.try_clone().ok()?, len)
+}
+
+#[cfg(windows)]
+fn map_windows(file: std::fs::File, len: usize) -> Option<FontBlob> {
     use std::os::windows::io::AsRawHandle;
     use std::ptr::NonNull;
     use std::sync::Arc;
@@ -659,17 +685,13 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
     };
 
     struct WinMmap {
+        _file: std::fs::File,
         ptr: NonNull<u8>,
         len: usize,
     }
 
-    // SAFETY: `load_file` only calls `map_readonly` on a handle opened with
-    // `FILE_FLAG_OPEN_REPARSE_POINT`, confirmed regular non-reparse via `file.metadata()`, whose
-    // canonical `%SystemRoot%\Fonts` path—resolved from the live handle (or pre-open on the
-    // reparse-point fallback)—passed `is_immutable_canonical_system_font_path`,
-    // preventing a mutable symlink or junction swap from redirecting the mapping. The view is
-    // read-only (`PAGE_READONLY` / `FILE_MAP_READ`) and stays mapped until `Drop`; Windows also
-    // prevents truncation of a file with an active section mapping.
+    // SAFETY: a live regular file is either system-managed or opened excluding writers.
+    // The handle outlives the read-only section, including across path replacement.
     unsafe impl Send for WinMmap {}
     // SAFETY: The mapped view is read-only and immutable across all threads.
     unsafe impl Sync for WinMmap {}
@@ -678,7 +700,7 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
         #[inline]
         fn as_ref(&self) -> &[u8] {
             // SAFETY: `ptr` was returned by `MapViewOfFile` for `len <= MAX_FONT_FILE_BYTES <= isize::MAX`
-            // readable bytes of an immutable OS system font file and stays mapped until `Drop`.
+            // readable bytes, write-excluded or OS-managed and mapped until `Drop`.
             unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
         }
     }
@@ -695,8 +717,7 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
     }
 
     // SAFETY: `file` is a valid open file handle opened with `FILE_FLAG_OPEN_REPARSE_POINT`,
-    // confirmed regular non-reparse, and verified immutable via its live canonical
-    // `%SystemRoot%\Fonts` path (or pre-open on the reparse-point fallback); `0 < len <= MAX_FONT_FILE_BYTES`.
+    // confirmed regular non-reparse, with stable bytes and a validated length.
     let mapping = unsafe {
         CreateFileMappingW(
             file.as_raw_handle(),
@@ -718,7 +739,7 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
         CloseHandle(mapping);
     }
     let ptr = NonNull::new(view.Value.cast::<u8>())?;
-    Some(FontBlob::new(Arc::new(WinMmap { ptr, len })))
+    Some(FontBlob::new(Arc::new(WinMmap { _file: file, ptr, len })))
 }
 
 #[cfg(not(any(unix, windows, target_arch = "wasm32")))]
