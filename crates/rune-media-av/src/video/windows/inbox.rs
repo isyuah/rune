@@ -181,7 +181,7 @@ impl Pipe {
         }
         Ok(inbox)
     }
-    /// A paused wallpaper has no next presentation deadline.
+    /// A full surface queue or paused wallpaper waits for the consumer.
     pub(super) fn wait_for_change<'a>(&self, inbox: MutexGuard<'a, Inbox>) -> MutexGuard<'a, Inbox> {
         self.wake.wait(inbox).unwrap_or_else(|e| e.into_inner())
     }

@@ -151,6 +151,8 @@ impl Player {
         Self::create(source.into(), Kind::Video, Vec::new(), true)
     }
     /// Silent looping background. On Windows this uses a shallow queue and skips audio negotiation.
+    /// A GPU wallpaper drawn by the window sleeps with one frame queued between draws.
+    /// Drop the player and its displaying elements to release the decoder.
     pub fn wallpaper(source: impl Into<MediaSource>) -> Self {
         let player = Self::video_only(source);
         #[cfg(all(windows, feature = "windows-media"))]

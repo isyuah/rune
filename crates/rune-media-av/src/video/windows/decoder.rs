@@ -496,10 +496,11 @@ impl Decoder {
                         s = pipe.lock();
                         continue;
                     }
-                    // Reopening a paused 4K wallpaper at a non-keyframe makes the hardware
-                    // decoder buffer the seek preroll. Sleep with its one queued frame until
-                    // play, seek, a surface change or the final handle dropping wakes us.
-                    if job.wallpaper && self.facts.gpu && !s.frames.is_empty() && job.clock.get().is_none() {
+                    // A cold first draw can outlast PARK. A surface wallpaper with its one
+                    // frame queued only needs a take, seek, layer change or stop. A running
+                    // layer still presents on its own clock.
+                    if job.wallpaper && self.facts.gpu && !s.frames.is_empty()
+                        && (self.layer.is_none() || job.clock.get().is_none()) {
                         s = pipe.wait_for_change(s);
                         s.touched = Some(rune_core::time::now());
                         continue;

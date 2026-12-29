@@ -1,0 +1,1 @@
+- Windows GPU wallpapers keep their queued frame across slow first draws, avoiding a second decoder open and seek during startup.
