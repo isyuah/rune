@@ -391,6 +391,21 @@ fn cube_view_defaults_square_face_validation_and_srv_base_layer() {
 }
 
 #[test]
+fn first_heap_fits_every_eligible_resource_and_pool_growth_is_bounded() {
+    use super::placement::{DEFAULT_HEAP_BLOCK_SIZE, PLACED_MAX_RESOURCE_SIZE, block_size};
+    let mib = 1024 * 1024;
+    for size in (64 * 1024..=PLACED_MAX_RESOURCE_SIZE).step_by(64 * 1024) {
+        let capacity = block_size(0, size);
+        assert!(capacity >= size && capacity.is_power_of_two());
+        assert!(capacity <= (2 * mib));
+    }
+    assert_eq!(block_size(0, 65536), mib);
+    assert_eq!(block_size(1, 65536), 2 * mib);
+    assert_eq!(block_size(2, 65536), DEFAULT_HEAP_BLOCK_SIZE);
+    assert_eq!(block_size(128, 65536), DEFAULT_HEAP_BLOCK_SIZE);
+}
+
+#[test]
 fn placed_block_virgin_cursor_tracks_virgin_recycled_and_coalesced_ranges() {
     let mut block = PlacedBlock::with_heap((), 4096);
     assert_eq!(block.alloc(512, 512), Some((0..512, false)));

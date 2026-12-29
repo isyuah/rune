@@ -6,6 +6,7 @@
 
 #![allow(unsafe_code)]
 
+mod placement;
 mod resource;
 mod ring;
 #[cfg(test)]
@@ -14,6 +15,10 @@ mod texture;
 mod validate;
 mod zero;
 
+pub use placement::DEFAULT_HEAP_BLOCK_SIZE;
+#[cfg(test)]
+pub(crate) use placement::PLACED_MAX_RESOURCE_SIZE;
+pub(crate) use placement::{align_up, can_place_in_default_block};
 pub use resource::Dx12Buffer;
 pub(crate) use ring::UploadSlabPin;
 pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
@@ -36,36 +41,6 @@ use crate::win_com::dxgi::*;
 
 use super::{Dx12Error, map_texture_format};
 
-/// Maximum block size for placed `DEFAULT` VRAM heaps.
-pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
-pub(crate) const PLACED_MAX_RESOURCE_SIZE: u64 = DEFAULT_HEAP_BLOCK_SIZE / 2;
-
-/// Rounds `offset` up to the next multiple of `align` (treating `align <= 1` as `1`), supporting
-/// both power-of-two and non-power-of-two alignments without overflowing `u64`.
-#[inline]
-pub(crate) const fn align_up(offset: u64, align: u64) -> Option<u64> {
-    if align <= 1 {
-        return Some(offset);
-    }
-    if align.is_power_of_two() {
-        let Some(v) = offset.checked_add(align - 1) else { return None };
-        Some(v & !(align - 1))
-    } else {
-        let rem = offset % align;
-        if rem == 0 { Some(offset) } else { offset.checked_add(align - rem) }
-    }
-}
-
-/// Returns `true` when a `DEFAULT` resource with `size_in_bytes` and `alignment` fits inside a
-/// 64 KiB-aligned 4 MiB placed block; larger or 4 MiB-aligned MSAA resources fall back to
-/// `CreateCommittedResource`.
-#[inline]
-pub(crate) const fn can_place_in_default_block(size_in_bytes: u64, alignment: u64) -> bool {
-    size_in_bytes > 0
-        && size_in_bytes <= PLACED_MAX_RESOURCE_SIZE
-        && alignment <= (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum HeapClass {
     Buffers,
@@ -81,13 +56,6 @@ impl HeapClass {
             Self::RtDsTextures => D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
         }
     }
-}
-
-// Each heap class starts independently. A UI with just glyphs and a few uniforms
-// shouldn't pay for three full blocks. Grow geometrically as the pool fills.
-fn block_size(blocks: usize, required: u64) -> u64 {
-    let base = DEFAULT_HEAP_BLOCK_SIZE >> (2usize.saturating_sub(blocks));
-    base.max(required.next_power_of_two())
 }
 
 static PLACED_CAPACITY: procwatch::Gauge = procwatch::Gauge::new("rune.dx12.placed_capacity");
@@ -257,7 +225,7 @@ impl Dx12MemoryAllocator {
                 let (block_index, range, recycled, heap) = if let Some(found) = chosen {
                     found
                 } else {
-                    let capacity = block_size(vec.len(), info.SizeInBytes);
+                    let capacity = placement::block_size(vec.len(), info.SizeInBytes);
                     let mut fresh = PlacedBlock::new(device, class, capacity)?;
                     let (range, recycled) = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
                         Dx12Error::OutOfMemory("resource exceeds placed block".into())
