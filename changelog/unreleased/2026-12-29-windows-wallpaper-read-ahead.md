@@ -1,0 +1,1 @@
+- Windows video wallpapers now pace local MP4, M4V and MOV input with decoder requests, reducing compressed video read-ahead during playback and pauses.

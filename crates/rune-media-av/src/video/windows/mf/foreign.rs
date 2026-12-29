@@ -9,11 +9,9 @@ use crate::video::Kind;
 #[cfg(feature = "ogg-audio")]
 use crate::video::foreign;
 #[cfg(feature = "ogg-audio")]
-use crate::win_com::wide_os_nul;
-#[cfg(feature = "ogg-audio")]
 use std::io::Read as _;
 #[cfg(feature = "ogg-audio")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Container extensions that `ogg-audio` can decode in Rust when Media Foundation cannot read
 /// them (Ogg Vorbis/Opus and WebM/Matroska Vorbis/Opus).
@@ -98,7 +96,7 @@ fn open_decoded_wav(lib: &'static Library, bytes: Vec<u8>) -> Result<Opened, Str
 #[cfg(feature = "ogg-audio")]
 fn read_target_bytes(target: &Target, sniff: bool) -> Result<Option<Vec<u8>>, String> {
     match target {
-        Target::Local { path, .. } => read_local_bytes(&wide_nul_to_path(path), sniff),
+        Target::Local { path, .. } => read_local_bytes(path, sniff),
         Target::Stream { stream, .. } => read_stream_bytes(stream, sniff),
         Target::Remote(_) => Ok(None),
     }
@@ -169,16 +167,9 @@ fn read_prefix(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usiz
 }
 
 #[cfg(feature = "ogg-audio")]
-fn wide_nul_to_path(wide: &[u16]) -> PathBuf {
-    use std::os::windows::ffi::OsStringExt as _;
-    let trimmed = wide.strip_suffix(&[0]).unwrap_or(wide);
-    PathBuf::from(std::ffi::OsString::from_wide(trimmed))
-}
-
-#[cfg(feature = "ogg-audio")]
 fn wav_target(path: &Path) -> Target {
     let plain = strip_verbatim_disk(path);
-    Target::Local { path: wide_os_nul(plain.as_os_str()), ext: "wav".into() }
+    Target::Local { path: plain.to_owned(), ext: "wav".into() }
 }
 
 /// Strips the `\\?\` verbatim prefix that `std::fs::canonicalize` adds to a plain local disk path

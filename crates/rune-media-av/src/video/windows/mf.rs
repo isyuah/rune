@@ -6,10 +6,11 @@
 #![allow(unsafe_code)]
 
 use super::super::Kind;
+use super::stream::wallpaper::{self, ReadDemand};
 pub(super) use super::target::Target;
 use crate::native_surface::ByteFrame;
 use crate::win_com::mf::*;
-use crate::win_com::{ComUnknown, DxWrapper, Guid, HResult, PropVariant, hr_message, wide_nul};
+use crate::win_com::{ComUnknown, DxWrapper, Guid, HResult, PropVariant, hr_message, wide_nul, wide_os_nul};
 use std::sync::OnceLock;
 use rune_win32::Win32::Foundation::HMODULE;
 use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
@@ -188,6 +189,11 @@ impl Library {
     /// and wildcard handler sniffing), or a remote URL whose first bytes say what it holds.
     /// It needs no GPU, so it runs while the decoders' device comes up.
     pub(super) fn resolve(&self, target: &Target) -> Result<IMFMediaSource, String> {
+        self.resolve_video(target, false).map(|(source, _)| source)
+    }
+
+    pub(super) fn resolve_video(&self, target: &Target, wallpaper: bool) -> Result<(IMFMediaSource, Option<ReadDemand>), String> {
+        let mut demand = None;
         let mut raw = std::ptr::null_mut();
         // SAFETY: as `attributes`; then a blocking resolve into an owned `IMFMediaSource`.
         unsafe {
@@ -197,12 +203,20 @@ impl Library {
             let (mut kind, mut object) = (MF_OBJECT_INVALID, None);
             match target {
                 Target::Local { path, ext } => {
-                    let mut stream_raw = std::ptr::null_mut();
-                    (self.create_file)(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, path.as_ptr(), &mut stream_raw)
-                        .ok()
-                        .map_err(open_error)?;
-                    let stream = IMFByteStream::from_raw_opt(stream_raw)
-                        .ok_or_else(|| "null Media Foundation byte stream".to_string())?;
+                    let stream = if wallpaper && matches!(ext.as_str(), "mp4" | "m4v" | "mov")
+                        && let Some((stream, control)) = wallpaper::open(path).map_err(|e| format!("open wallpaper: {e}"))?
+                    {
+                        demand = Some(control);
+                        stream
+                    } else {
+                        let mut stream_raw = std::ptr::null_mut();
+                        let path = wide_os_nul(path.as_os_str());
+                        (self.create_file)(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, path.as_ptr(), &mut stream_raw)
+                            .ok()
+                            .map_err(open_error)?;
+                        IMFByteStream::from_raw_opt(stream_raw)
+                            .ok_or_else(|| "null Media Foundation byte stream".to_string())?
+                    };
                     // Extension-matched byte-stream handler only: no wildcard handler enumeration
                     // and no process-local plugins; `CreateObjectFromByteStream` skips scheme handlers.
                     let flags = (MF_RESOLUTION_MEDIASOURCE | MF_RESOLUTION_READ | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS).0 as u32;
@@ -222,7 +236,8 @@ impl Library {
                     resolver.CreateObjectFromURL(url.as_ptr(), flags, None, &mut kind, &mut object).map_err(open_error)?;
                 }
             }
-            object.ok_or("no media source")?.cast::<IMFMediaSource>().map_err(mf_message)
+            let source = object.ok_or("no media source")?.cast::<IMFMediaSource>().map_err(mf_message)?;
+            Ok((source, demand))
         }
     }
 
@@ -267,6 +282,7 @@ pub(super) struct Reader {
     /// Released before `source` is shut down in `Drop`.
     reader: Option<IMFSourceReader>,
     source: IMFMediaSource,
+    demand: Option<ReadDemand>,
     decode: Decode,
     video: Option<u32>,
     audio: Option<u32>,
@@ -311,6 +327,8 @@ impl Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        // Dispatch outstanding reads before MF waits for its workers at shutdown.
+        self.demand = None;
         self.reader = None;
         // SAFETY: `MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN` kept `source` alive
         // across reader releases; now that no reader holds it, shut it down cleanly.
@@ -329,6 +347,13 @@ pub(super) struct Opened {
     /// The clip has an audio stream, decodable when it was set up (`audio`).
     pub has_sound: bool,
     pub duration: f64,
+}
+
+impl Opened {
+    pub(super) fn attach_input(&mut self, mut demand: ReadDemand) {
+        demand.configure(self.duration, self.picture.and_then(|picture| picture.frame_duration));
+        self.reader.demand = Some(demand);
+    }
 }
 
 /// How the reader decodes.
@@ -442,6 +467,7 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
                 lib,
                 reader: Some(raw),
                 source,
+                demand: None,
                 decode,
                 video,
                 audio,
@@ -634,6 +660,9 @@ pub(super) unsafe fn duration(reader: &IMFSourceReader) -> f64 {
 
 /// Moves the reader to `seconds`; it lands on the key frame at or before it.
 pub(super) fn seek(reader: &mut Reader, seconds: f64) -> Result<(), String> {
+    if let Some(demand) = &reader.demand {
+        demand.resume();
+    }
     if step_reader(&mut reader.state, ReaderEvent::Seek { has_video: reader.video.is_some() }) == Some(SeekAction::RebuildThenSeek) {
         reader.rebuild()?;
     }
@@ -653,12 +682,18 @@ pub(super) struct Read {
 }
 
 pub(super) fn read(reader: &mut Reader, stream: u32) -> Result<Read, String> {
+    if let Some(demand) = &reader.demand {
+        demand.read();
+    }
     let _ = step_reader(&mut reader.state, ReaderEvent::Read);
     let raw = reader.reader.as_ref().ok_or("no active source reader")?;
     let (mut index, mut flags, mut time, mut sample) = (0u32, 0u32, 0i64, None);
     // SAFETY: a blocking read into locals.
-    unsafe { raw.ReadSample(stream, 0, Some(&mut index), Some(&mut flags), Some(&mut time), Some(&mut sample)) }
-        .map_err(|e| format!("decode: {}", hr_message(e)))?;
+    let result = unsafe { raw.ReadSample(stream, 0, Some(&mut index), Some(&mut flags), Some(&mut time), Some(&mut sample)) };
+    if let Some(demand) = &reader.demand {
+        demand.idle();
+    }
+    result.map_err(|e| format!("decode: {}", hr_message(e)))?;
     Ok(Read { stream: index, flags: flags as i32, time: time as f64 / TICKS, sample })
 }
 

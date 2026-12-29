@@ -529,9 +529,9 @@ fn resolve_hwnd(explicit: Option<isize>) -> Option<usize> {
         // SAFETY: `lparam` was exposed from the stack-allocated `Search` in `resolve_hwnd` and
         // `EnumWindows` invokes `visit` synchronously before returning.
         let search = unsafe { &mut *ptr };
-        // SAFETY: `IsWindowVisible` safely queries any non-null `HWND`.
         if !hwnd.is_null()
             && hwnd_belongs_to(hwnd, search.pid)
+            // SAFETY: `IsWindowVisible` safely queries any non-null `HWND`.
             && unsafe { IsWindowVisible(hwnd) } != 0
         {
             search.found = hwnd.expose_provenance();

@@ -255,17 +255,22 @@ impl Decoder {
             // while this one resolves the source: the two don't depend on each other.
             let (device, source, t_device) = std::thread::scope(|s| {
                 let device = s.spawn(|| (rune_device(), us(t0)));
-                let source = lib.resolve(&target);
+                let source = lib.resolve_video(&target, job.wallpaper);
                 let (device, t_device) = device.join().ok().unwrap_or((None, 0));
                 (device, source, t_device)
             });
-            let source = mf::SourceGuard::new(source?);
+            let (source, demand) = source?;
+            let source = mf::SourceGuard::new(source);
             let t_source = us(t0);
             rune_core::marks::mark("video.device");
             // Software decoding still uploads its pictures from this thread, not the UI's.
             let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
             let decode = manager.map_or(Decode::Cpu, |manager| Decode::Gpu { manager, low_latency: job.wallpaper });
-            (device, mf::open(lib, source.take()?, job.kind, decode, !job.wallpaper)?, t_device, t_source)
+            let mut opened = mf::open(lib, source.take()?, job.kind, decode, !job.wallpaper)?;
+            if let Some(input) = demand {
+                opened.attach_input(input);
+            }
+            (device, opened, t_device, t_source)
         };
         let t_reader = us(t0);
         let duration = opened.duration;

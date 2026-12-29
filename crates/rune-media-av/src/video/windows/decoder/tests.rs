@@ -347,6 +347,33 @@ fn wallpaper_reads_pictures_without_selecting_the_clips_audio_track() {
 }
 
 #[test]
+fn wallpaper_seeks_and_closes_while_the_source_has_read_ahead() {
+    let (done, released) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _com = ComGuard::enter();
+        let mut decoder = silent_video(true);
+        let video = decoder.video.index().unwrap();
+        for pass in 0..3 {
+            if pass != 0 {
+                mf::seek(&mut decoder.reader, 0.0).unwrap();
+            }
+            let first = mf::read(&mut decoder.reader, video).unwrap();
+            assert!(first.sample.is_some() && first.time < 0.1);
+            let mut previous = first.time;
+            for _ in 0..15 {
+                let frame = mf::read(&mut decoder.reader, video).unwrap();
+                assert!(frame.sample.is_some() && frame.time > previous);
+                previous = frame.time;
+            }
+        }
+        drop(decoder);
+        done.send(()).ok();
+    });
+    released.recv_timeout(Duration::from_secs(15)).expect("wallpaper seek or shutdown stalled");
+    worker.join().unwrap();
+}
+
+#[test]
 fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
     let _com = ComGuard::enter();
     let d = silent_video(false);

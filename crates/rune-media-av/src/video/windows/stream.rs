@@ -1,7 +1,8 @@
-//! In-memory media on Media Foundation: a read-only COM `IMFByteStream` over a
-//! [`MediaStream`], so a container held in memory opens without a temporary file.
+//! Read-only COM `IMFByteStream` for in-memory media and demand-driven local wallpapers.
 
 #![allow(unsafe_code)]
+
+pub(super) mod wallpaper;
 
 use super::mf;
 use crate::video::MediaStream;
@@ -16,25 +17,43 @@ use crate::win_com::{
 };
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32};
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+use std::os::windows::io::AsRawHandle;
 use std::sync::{Mutex, MutexGuard};
+use rune_win32::Win32::Storage::FileSystem::ReadFile;
 use rune_win32::core::BOOL;
 
-/// A read-only, single-vtable agile COM `IMFByteStream` over an in-memory [`MediaStream`].
+enum Source {
+    Media(MediaStream),
+    Wallpaper { file: File, len: u64, dispatch: std::sync::Arc<wallpaper::Dispatch> },
+}
+
+impl Source {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Media(stream) => stream.len(),
+            Self::Wallpaper { len, .. } => *len,
+        }
+    }
+}
+
+/// A read-only, single-vtable agile COM `IMFByteStream`.
 #[repr(C)]
 pub(super) struct ByteStreamCom {
     vtbl: *const IMFByteStreamVtbl,
     refs: AtomicU32,
     ftm: AtomicPtr<c_void>,
-    stream: MediaStream,
+    stream: Source,
     /// The cursor `Read` and `Seek` share. One lock covers reading at the cursor and moving it,
     /// so concurrent reads each start where the previous one ended.
     position: Mutex<u64>,
 }
 
-// Compile-time proof that `MediaStream` + `Mutex<u64>` are `Send + Sync`, justifying `IAgileObject`.
+// Compile-time proof that the source and cursor can be shared by MF work queues.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<MediaStream>();
+    assert_send_sync::<Source>();
     assert_send_sync::<Mutex<u64>>();
 };
 
@@ -90,6 +109,10 @@ impl ByteStreamCom {
     };
 
     pub(super) fn create(stream: MediaStream) -> IMFByteStream {
+        Self::from_source(Source::Media(stream))
+    }
+
+    fn from_source(stream: Source) -> IMFByteStream {
         let raw = Box::into_raw(Box::new(Self {
             vtbl: &Self::VTBL,
             refs: AtomicU32::new(1),
@@ -132,13 +155,33 @@ impl ByteStreamCom {
         if want == 0 {
             return Ok(0);
         }
+        let stream = match &self.stream {
+            Source::Media(stream) => stream,
+            Source::Wallpaper { file, .. } => {
+                let mut file = file;
+                // The cursor lock serializes positioning and the synchronous read.
+                file.seek(SeekFrom::Start(start)).map_err(io_error_to_hresult)?;
+                let mut read = 0;
+                // SAFETY: this file was opened for synchronous reads. The COM caller
+                // supplies cb writable bytes and want <= cb. ReadFile initializes
+                // them directly without forming a Rust reference to uninitialized data.
+                let ok = unsafe {
+                    ReadFile(file.as_raw_handle(), pb, want as u32, &mut read, std::ptr::null_mut())
+                };
+                if ok == 0 {
+                    return Err(io_error_to_hresult(std::io::Error::last_os_error()));
+                }
+                *position = start + u64::from(read);
+                return Ok(read);
+            }
+        };
         // Stage reads into an initialized stack buffer and copy out via `copy_nonoverlapping` so
         // no `&mut [u8]` reference is ever formed over potentially uninitialized COM buffer `pb`.
         let mut buf = [0u8; STACK_CHUNK];
         let mut copied = 0usize;
         while copied < want {
             let step = (want - copied).min(STACK_CHUNK);
-            let n = match self.stream.read_at(start + copied as u64, &mut buf[..step]) {
+            let n = match stream.read_at(start + copied as u64, &mut buf[..step]) {
                 Ok(n) => n,
                 Err(_) if copied > 0 => break,
                 Err(err) => return Err(io_error_to_hresult(err)),
@@ -268,7 +311,11 @@ impl ByteStreamCom {
             // the state object it passed here, so that object travels as the result's state and
             // our byte count as its object.
             let result = library.async_read_result(callback, state, read).map_err(|_| HResult::E_FAIL)?;
-            library.invoke(&result).map_err(|_| HResult::E_FAIL)
+            match &me.stream {
+                Source::Media(_) => library.invoke(&result),
+                Source::Wallpaper { dispatch, .. } => dispatch.complete(result, read),
+            }
+            .map_err(|_| HResult::E_FAIL)
         })
     }
 

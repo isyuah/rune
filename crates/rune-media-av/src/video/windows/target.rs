@@ -3,7 +3,7 @@
 
 use super::super::source::looks_like_hls_url;
 use super::super::{MediaSource, MediaStream};
-use crate::win_com::{wide_nul, wide_os_nul};
+use crate::win_com::wide_nul;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Diagnostic returned when a Windows Media Foundation target is a remote HLS playlist URL.
@@ -17,8 +17,8 @@ pub(super) fn is_remote_hls_url(url: &str) -> bool {
 
 /// Validated media target before Media Foundation loads or touches the network/filesystem.
 pub(super) enum Target {
-    /// NUL-terminated UTF-16 absolute local path and lowercase container extension.
-    Local { path: Vec<u16>, ext: String },
+    /// Absolute local path and lowercase container extension.
+    Local { path: PathBuf, ext: String },
     /// NUL-terminated UTF-16 HTTP(S) URL.
     Remote(Vec<u16>),
     Stream { stream: MediaStream, ext: String },
@@ -59,7 +59,7 @@ impl Target {
 /// before touching disk or Media Foundation. Refuses UNC shares, Win32/NT device namespaces,
 /// embedded URL schemes, NTFS alternate data streams, reserved DOS device names, trailing
 /// dots/spaces, and shortcut/playlist redirectors (`.url`, `.lnk`, `.asx`, `.m3u8`, etc.).
-fn validate_local_file(path: &Path) -> Result<(Vec<u16>, String), String> {
+fn validate_local_file(path: &Path) -> Result<(PathBuf, String), String> {
     let raw = path.to_str().ok_or_else(|| path_err_cold("unsupported local path", path))?;
     if raw.is_empty() || raw.chars().any(char::is_control) || raw.contains(['?', '*']) {
         return Err(path_err_cold("unsupported local path", path));
@@ -102,7 +102,7 @@ fn validate_local_file(path: &Path) -> Result<(Vec<u16>, String), String> {
     if !meta.is_file() {
         return Err(path_err_cold("not a file", path));
     }
-    Ok((wide_os_nul(abs.as_os_str()), ext))
+    Ok((abs, ext))
 }
 
 /// `{what}: {path}` rejection messages, outlined off the validation fast path.

@@ -60,7 +60,7 @@ mod ogg_enabled {
     use crate::win_com::mf::MF_SOURCE_READERF_ENDOFSTREAM;
     use std::sync::Arc;
 
-    fn fixture_path(name: &str) -> PathBuf {
+    fn fixture_path(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../rune/tests/fixtures")
             .join(name)
