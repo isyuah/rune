@@ -233,6 +233,18 @@ impl VideoLayers {
         let mut out = Frame::default();
         let window_ready = env.handed.is_some() && env.premultiplied && env.punch_ready && env.enabled;
         let isolated_now = crate::render::isolated_surfaces(draws, instances);
+        // A punched-out video is invisible to subsequent backdrop readers. Keep it
+        // in the main pass so blur can sample it without a full-size isolated layer.
+        // Scan once even if several clips are present, and skip non-video frames.
+        let last_reader = if draws.is_empty() {
+            None
+        } else {
+            instances.iter().rposition(|i| match i.kind() {
+                Some(crate::render::Kind::BackdropBlur) => true,
+                Some(crate::render::Kind::Effect) => i.params[0] != 0.0,
+                _ => false,
+            })
+        };
         let mut wanted = false;
         let mut kept = Vec::with_capacity(draws.len());
         for (draw_index, d) in draws.iter().enumerate() {
@@ -267,6 +279,7 @@ impl VideoLayers {
             let layerable = status.running
                 && !status.refused
                 && !isolated
+                && last_reader.is_none_or(|at| at < d.before_instance as usize)
                 && !duplicate
                 && d.opacity > 0.0
                 && d.filter == crate::ImageFilter::Linear;

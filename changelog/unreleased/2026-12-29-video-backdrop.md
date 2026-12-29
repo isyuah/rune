@@ -1,0 +1,1 @@
+- On Windows, videos drawn below a backdrop blur or a backdrop-reading effect now stay in the window pass so the effect samples the actual video without an extra isolated layer.

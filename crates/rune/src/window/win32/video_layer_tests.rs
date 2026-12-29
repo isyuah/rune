@@ -467,6 +467,10 @@ impl FakeLayerHost {
     }
 
     fn run(&mut self, layers: &mut VideoLayers, draws: &[SurfaceDraw], env: FrameEnv) -> Frame {
+        self.run_scene(layers, draws, &[], env)
+    }
+
+    fn run_scene(&mut self, layers: &mut VideoLayers, draws: &[SurfaceDraw], instances: &[crate::render::Instance], env: FrameEnv) -> Frame {
         let showing = self.showing;
         let asks = &mut self.asks;
         let unlayered = &mut self.unlayered;
@@ -475,7 +479,7 @@ impl FakeLayerHost {
         let commits = &mut self.commits;
         layers.frame_with(
             draws,
-            &[],
+            instances,
             env,
             |video, ask| {
                 asks.push((Arc::as_ptr(video) as usize, ask));
@@ -537,6 +541,29 @@ fn loupe_draw(surface: &NativeSurface, rect: [f32; 4]) -> SurfaceDraw {
     SurfaceDraw::new(surface.clone(), rect)
         .with_place(SurfacePlace { anchor: [Align::Start; 2], unscaled: true })
         .with_image_filter(ImageFilter::Nearest)
+}
+
+#[test]
+fn backdrop_after_a_video_returns_its_picture_to_the_main_pass() {
+    use bytemuck::Zeroable;
+    let (player, key, _) = test_player_with_frame();
+    let rect = [0.0, 0.0, 64.0, 32.0];
+    let mut draw = SurfaceDraw::new(player.surface().clone(), rect);
+    let blur = crate::render::Instance {
+        rect,
+        params: [20.0, crate::render::KIND_BACKDROP_BLUR, 0.0, 1.0],
+        ..Zeroable::zeroed()
+    };
+    let mut layers = VideoLayers::default();
+    let mut host = FakeLayerHost { showing: true, ..FakeLayerHost::default() };
+    let mut frame = |draw| host.run_scene(&mut layers, &[draw], &[blur], ready_env(crate::time::now()));
+    draw.before_instance = 1;
+    frame(draw.clone());
+    frame(draw.clone());
+    assert_eq!(frame(draw.clone()).punched, [key]);
+    draw.before_instance = 0;
+    assert!(frame(draw).punched.is_empty());
+    assert_eq!(host.unlayered, [key]);
 }
 
 #[test]
