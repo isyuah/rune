@@ -484,7 +484,7 @@ impl Gpu {
             experimental_features,
             // Forwarded from `App::gpu_memory_policy` / `set_gpu_memory_policy` for descriptor
             // compatibility; Rune's first-party DX12 and Vulkan backends currently ignore
-            // `memory_hints` and use fixed 4 MiB heaps/slabs (see `GpuMemoryPolicy`).
+            // `memory_hints` and choose their own heap/slab sizes (see `GpuMemoryPolicy`).
             memory_hints: crate::gpu::memory::wgpu_hints(),
             trace: Default::default(),
         }))

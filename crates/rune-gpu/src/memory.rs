@@ -11,7 +11,7 @@ use std::sync::Mutex;
 /// [`GpuMemoryPolicy::MemoryUsage`] (`4 MiB..8 MiB`).
 ///
 /// Kept for [`crate::DeviceDescriptor::memory_hints`] compatibility; Rune's first-party DX12 and
-/// Vulkan allocators currently ignore `memory_hints` and always use fixed `4 MiB` blocks/slabs
+/// Vulkan allocators currently ignore `memory_hints` and use their own block sizes
 /// (see [`GpuMemoryPolicy`]).
 pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(8 * 1024 * 1024);
 
@@ -22,7 +22,7 @@ pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(8 * 1024 * 1
 /// restarts a prewarmed or parked GPU device, **but none of Rune's current GPU backends read
 /// `memory_hints`**, so this setting has no effect on allocator block sizes:
 ///
-/// - **DX12 (Windows):** Always uses fixed `4 MiB` placed `DEFAULT` heaps for resources up to
+/// - **DX12 (Windows):** Grows placed `DEFAULT` heaps from `1 MiB` to `4 MiB` for resources up to
 ///   `2 MiB` with at most `64 KiB` alignment (when placed suballocation is enabled for the
 ///   adapter). Larger resources, `4 MiB`-aligned MSAA targets, and host-visible buffers use
 ///   committed allocations (`CreateCommittedResource`).
@@ -35,8 +35,7 @@ pub const MEMORY_USAGE_BLOCK_SIZE: Range<u64> = (4 * 1024 * 1024)..(8 * 1024 * 1
 /// - **Noop:** Ignored; performs no GPU memory allocation.
 ///
 /// Apps that previously set `GpuMemoryPolicy::Manual { block_size: (4 << 20)..(4 << 20) }` to keep
-/// integrated-GPU blocks at `4 MiB` already get `4 MiB` blocks by default on DX12 and Vulkan and
-/// can remove the call.
+/// integrated-GPU blocks at `4 MiB` can remove the call on DX12 and Vulkan.
 ///
 /// # Example
 ///

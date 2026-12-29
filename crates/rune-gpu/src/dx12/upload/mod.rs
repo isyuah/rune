@@ -1,7 +1,7 @@
 //! Zero-`gpu-allocator` DX12 memory manager:
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers (mapped once at creation)
 //! - 2 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
-//! - Legacy-Intel-safe 4 MiB linear first-fit coalescing placed `DEFAULT` heaps
+//! - Legacy-Intel-safe growing linear first-fit coalescing placed `DEFAULT` heaps
 //!   with committed fallback on legacy Intel UMA
 
 #![allow(unsafe_code)]
@@ -36,7 +36,7 @@ use crate::win_com::dxgi::*;
 
 use super::{Dx12Error, map_texture_format};
 
-/// 4 MiB block size for placed `DEFAULT` VRAM heaps.
+/// Maximum block size for placed `DEFAULT` VRAM heaps.
 pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
 pub(crate) const PLACED_MAX_RESOURCE_SIZE: u64 = DEFAULT_HEAP_BLOCK_SIZE / 2;
 
@@ -83,9 +83,19 @@ impl HeapClass {
     }
 }
 
-/// One 4 MiB `ID3D12Heap` managed by a linear first-fit coalescing free-list suballocator.
+// Each heap class starts independently. A UI with just glyphs and a few uniforms
+// shouldn't pay for three full blocks. Grow geometrically as the pool fills.
+fn block_size(blocks: usize, required: u64) -> u64 {
+    let base = DEFAULT_HEAP_BLOCK_SIZE >> (2usize.saturating_sub(blocks));
+    base.max(required.next_power_of_two())
+}
+
+static PLACED_CAPACITY: procwatch::Gauge = procwatch::Gauge::new("rune.dx12.placed_capacity");
+
+/// One `ID3D12Heap` managed by a linear first-fit coalescing free-list suballocator.
 struct PlacedBlock<H = ID3D12Heap> {
     heap: H,
+    _capacity: procwatch::Lease,
     free: Vec<Range<u64>>,
     live_bytes: u64,
     virgin_cursor: u64,
@@ -100,18 +110,17 @@ impl PlacedBlock {
             Flags: class.heap_flags(),
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: valid 4 MiB `DEFAULT` heap descriptor.
+        // SAFETY: size is a power of two in 1..=4 MiB, aligned for DEFAULT placement.
         unsafe { device.CreateHeap(&desc, &mut heap) }
-            .map_err(|e| Dx12Error::from_win("CreateHeap(DEFAULT 4MiB)", &e))?;
+            .map_err(|e| Dx12Error::from_win("CreateHeap(DEFAULT)", &e))?;
         let heap = heap.ok_or_else(|| Dx12Error::OutOfMemory("CreateHeap returned null".into()))?;
-        Ok(Self { heap, free: vec![0..size], live_bytes: 0, virgin_cursor: 0 })
+        Ok(Self::with_heap(heap, size))
     }
 }
 
 impl<H> PlacedBlock<H> {
-    #[cfg(test)]
     fn with_heap(heap: H, size: u64) -> Self {
-        Self { heap, free: vec![0..size], live_bytes: 0, virgin_cursor: 0 }
+        Self { heap, _capacity: PLACED_CAPACITY.track(size as usize), free: vec![0..size], live_bytes: 0, virgin_cursor: 0 }
     }
 
     fn alloc(&mut self, size: u64, align: u64) -> Option<(Range<u64>, bool)> {
@@ -248,9 +257,10 @@ impl Dx12MemoryAllocator {
                 let (block_index, range, recycled, heap) = if let Some(found) = chosen {
                     found
                 } else {
-                    let mut fresh = PlacedBlock::new(device, class, DEFAULT_HEAP_BLOCK_SIZE)?;
+                    let capacity = block_size(vec.len(), info.SizeInBytes);
+                    let mut fresh = PlacedBlock::new(device, class, capacity)?;
                     let (range, recycled) = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
-                        Dx12Error::OutOfMemory("resource exceeds 4 MiB placed block".into())
+                        Dx12Error::OutOfMemory("resource exceeds placed block".into())
                     })?;
                     let heap = fresh.heap.clone();
                     let idx = if let Some(empty_idx) = vec.iter().position(Option::is_none) {
@@ -341,7 +351,7 @@ impl Dx12MemoryAllocator {
         }
         drop(retired_heap);
     }
-    /// Drops empty 4 MiB placed `DEFAULT` heaps strictly outside `self.pools`.
+    /// Drops empty placed `DEFAULT` heaps strictly outside `self.pools`.
     pub(crate) fn trim(&self) {
         let (mut out, mut g) = (Vec::new(), self.pools.lock().unwrap_or_else(|e| e.into_inner()));
         { let p = &mut *g; for v in [&mut p.buffers, &mut p.textures, &mut p.rtds] { out.extend(v.iter_mut().filter_map(|s| s.take_if(|b| b.live_bytes == 0))); while v.last().is_some_and(Option::is_none) { v.pop(); } if v.is_empty() { v.shrink_to_fit(); } } }

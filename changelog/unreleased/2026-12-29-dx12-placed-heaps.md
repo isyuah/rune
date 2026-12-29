@@ -1,0 +1,1 @@
+- Windows starts each DX12 placed heap pool at 1 MiB when the requested resource fits and grows it up to 4 MiB. GPU profiling now reports reserved placed heap and upload slab capacity separately.

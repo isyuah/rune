@@ -116,8 +116,11 @@ pub(crate) fn validate_staged_texture_source_len(
     Ok(())
 }
 
+static UPLOAD_CAPACITY: procwatch::Gauge = procwatch::Gauge::new("rune.dx12.upload_capacity");
+
 /// Shared persistently mapped slab backing one or more [`UploadSlice`]s.
 pub(crate) struct UploadSlabInner {
+    _capacity: procwatch::Lease,
     pub(crate) resource: ID3D12Resource,
     mapped: NonNull<u8>,
     size: u64,
@@ -260,6 +263,7 @@ impl UploadSlab {
             .ok_or_else(|| Dx12Error::OutOfMemory("Map(UploadSlab) returned null".into()))?;
         Ok(Self {
             inner: Arc::new(UploadSlabInner {
+                _capacity: UPLOAD_CAPACITY.track(size as usize),
                 resource,
                 mapped,
                 size,

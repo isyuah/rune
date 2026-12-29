@@ -25,11 +25,11 @@ impl<S: 'static> App<S> {
     /// [`crate::warm_gpu`], or [`crate::warm_gpu_cache`] to avoid that).
     ///
     /// None of Rune's current GPU backends read `memory_hints`, so this has no effect on
-    /// allocator block sizes: DX12 (Windows) always uses fixed `4 MiB` placed `DEFAULT` heaps
+    /// allocator block sizes: DX12 (Windows) uses `1–4 MiB` placed `DEFAULT` heaps
     /// (with committed allocations for larger/MSAA and host-visible resources), Vulkan
     /// (Linux/Android) always uses fixed `4 MiB` TLSF slabs under `256 KiB` (with dedicated
     /// allocations at or above `256 KiB`), and Metal, WebGPU, WebGL2, and Noop ignore it.
-    /// Apps that tuned `4 MiB..4 MiB` blocks already get `4 MiB` by default and can drop this call.
+    /// Apps that tuned `4 MiB..4 MiB` blocks can drop this call.
     ///
     /// # Example
     ///
