@@ -1,0 +1,1 @@
+- Strong backdrop blurs reuse the first downsampled level for the final composite input, so the separate upsample texture starts at quarter resolution while keeping the same filter taps.

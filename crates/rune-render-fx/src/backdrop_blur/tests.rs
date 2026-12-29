@@ -594,7 +594,7 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
             assert_eq!(f.ensure_capacity(&device, 16), 16);
             assert!(!f.shrink_pending);
         }
-        blur.ensure_pyramid(&device, [STEP * 2, STEP * 2], [STEP * 4, STEP * 4]);
+        blur.ensure_pyramid(&device, [STEP * 2, STEP * 2], [STEP * 4, STEP * 4], false);
         if let Some(f) = blur.filter.as_mut() {
             assert!(!f.shrink_pending);
             assert_eq!(f.ensure_capacity(&device, 8), 16);

@@ -75,6 +75,39 @@ fn backdrop_blur_inst(rect: [f32; 4], sigma: f32) -> Instance {
 }
 
 #[test]
+fn strong_glass_reuses_the_fine_level_without_changing_the_composite() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_gpu() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let target = Offscreen::new(&device, 256, 128);
+    let mut draw = |sigma: f32| {
+        let mut blur = backdrop_blur_inst([0.0, 0.0, 256.0, 128.0], sigma);
+        blur.fill[3] = 1.0;
+        let instances = [
+            rect_inst([0.0, 0.0, 128.0, 128.0], [1.0, 0.0, 0.0, 1.0]),
+            rect_inst([128.0, 0.0, 128.0, 128.0], [0.0, 0.0, 1.0, 1.0]),
+            blur,
+        ];
+        renderer.prepare(&device, &queue, &mut atlas, &instances, (256, 128));
+        let bytes = renderer.gpu_resource_usage().bytes(crate::GpuResourceKind::BackdropBlurPyramid);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(&queue, enc);
+        (bytes, target.read(&device))
+    };
+    let (before, reference) = draw(8.0);
+    let (strong, _) = draw(20.0);
+    let (after, reused) = draw(8.0);
+    assert!(strong < before && after == strong);
+    let edge = (64 * 256 + 128) * 4;
+    assert!(reference[edge] > 0 && reference[edge + 2] > 0);
+    assert!(reference.iter().zip(&reused).all(|(a, b)| a.abs_diff(*b) <= 1));
+    assert_eq!(draw(2.0).0, before, "a shallow blur needs the original fine input");
+}
+
+#[test]
 fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
     crate::install_fx_bootstrap();
     let Some((device, queue)) = test_gpu() else { return };

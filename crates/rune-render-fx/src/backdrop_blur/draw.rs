@@ -221,13 +221,18 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
             need[0] = need[0].max(g.total_size[0]);
             need[1] = need[1].max(g.total_size[1]);
         }
+        // All batches use the same backing. Keep the separate fine level for
+        // shallow blurs. The extra level of hysteresis avoids reallocating while
+        // the radius animates across the first crossfade boundary.
+        let min_levels = if blur.pyramid.as_ref().is_some_and(|p| p.reuse_down) { 2 } else { 3 };
+        let reuse_down = inputs.iter().all(|input| input.plan.levels >= min_levels);
         let cap = plan::pyramid_cap(need, max_dim);
         let _retention = blur.pyramid_retention.step(pass::BackdropRetentionEvent::Used);
         if rotate_in_flight {
             let size = plan::pyramid_target_size(prev_pyramid_size, need, cap);
-            blur.rebuild_pyramid_cold(device, size);
+            blur.rebuild_pyramid_cold(device, size, reuse_down);
         } else {
-            blur.ensure_pyramid(device, need, cap);
+            blur.ensure_pyramid(device, need, cap, reuse_down);
         }
         let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else {
             blur.inputs = inputs; blur.surface_positions = surface_positions;

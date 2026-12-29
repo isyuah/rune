@@ -522,8 +522,8 @@ impl super::BackdropBlur {
     fn gpu_parts(&self) -> (u64, u32, u64, u64, u32) {
         let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
         let (pyr_bytes, pyr_allocs) = self.pyramid.as_ref().map_or((0, 0), |p| {
-            let down = crate::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp);
-            let up = crate::residency::mip_chain_bytes(p.size[0], p.size[1], p.up.len() as u32, 1, bpp);
+            let down = crate::residency::texture_logical_bytes(&p._down_texture);
+            let up = crate::residency::texture_logical_bytes(&p._up_texture);
             (down.saturating_add(up), 2)
         });
         let (filter_bytes, filter_allocs) = self.filter.as_ref().map_or((0, 0), |f| (f.uniforms.size(), 1));
