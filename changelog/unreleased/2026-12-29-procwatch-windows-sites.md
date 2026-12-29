@@ -1,0 +1,1 @@
+- Windows allocation-site reports build with sharded heap counters and include pending per-thread bytes in their live and peak totals.

@@ -170,7 +170,8 @@ fn report() -> String {
     let mut out = String::new();
     writeln!(out, "interval {INTERVAL}").ok();
     writeln!(out, "dropped {}", SAMPLER.dropped.load(Relaxed)).ok();
-    writeln!(out, "heap {} {}", super::super::LIVE.load(Relaxed), super::super::PEAK.load(Relaxed)).ok();
+    let live = super::super::sum_live_clamped();
+    writeln!(out, "heap {live} {}", super::super::refresh_peak(live)).ok();
     for (base, size, path) in modules() {
         writeln!(out, "module {base:x} {size:x} {path}").ok();
     }
