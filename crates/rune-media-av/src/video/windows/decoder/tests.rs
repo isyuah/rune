@@ -329,6 +329,7 @@ fn silent_video(wallpaper: bool) -> Decoder {
         looping: false,
         sound: None,
         output_device: None,
+        output_hint: super::gpu::OutputHint::default(),
         notify: Box::new(|| {}),
         clock: Arc::new(audio::Clock::default()),
         started: rune_core::time::now(),

@@ -284,6 +284,7 @@ pub(super) struct Reader {
     source: IMFMediaSource,
     demand: Option<ReadDemand>,
     decode: Decode,
+    advanced_video: bool,
     video: Option<u32>,
     audio: Option<u32>,
     state: ReaderState,
@@ -319,7 +320,7 @@ impl Reader {
     fn rebuild(&mut self) -> Result<(), String> {
         // Release the old reader (and its `msmpeg2vdec.dll` instance) before creating a new one.
         self.reader = None;
-        let reader = build_reader(self.lib, &self.source, &self.decode, self.video, self.audio)?;
+        let reader = build_reader(self.lib, &self.source, &self.decode, self.advanced_video, self.video, self.audio)?;
         self.reader = Some(reader);
         Ok(())
     }
@@ -365,6 +366,15 @@ pub(super) enum Decode {
 }
 
 pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: &Decode) -> Result<IMFSourceReader, String> {
+    create_raw_reader_with_processing(lib, source, decode, true)
+}
+
+fn create_raw_reader_with_processing(
+    lib: &Library,
+    source: &IMFMediaSource,
+    decode: &Decode,
+    advanced_video: bool,
+) -> Result<IMFSourceReader, String> {
     let attributes = lib.attributes(5)?;
     // SAFETY: plain attribute writes on an object this thread owns.
     unsafe {
@@ -377,8 +387,10 @@ pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: 
                 attributes.SetUINT32(&MF_LOW_LATENCY, 1).map_err(mf_message)?;
             }
         }
-        // Converts a decoder's other output (P010, YUY2, interlaced) to progressive NV12.
-        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(mf_message)?;
+        if advanced_video {
+            // Converts a decoder's other output (P010, YUY2, interlaced) to progressive NV12.
+            attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(mf_message)?;
+        }
         // Keep `source` alive when the reader is released so software seeks can swap in a fresh
         // reader; `Reader::drop` shuts `source` down once done.
         attributes.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1).map_err(mf_message)?;
@@ -386,14 +398,21 @@ pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: 
     lib.reader(source, &attributes)
 }
 
+unsafe fn is_progressive_nv12(media_type: &IMFMediaType) -> bool {
+    // `MFVideoInterlace_Unknown = 0`, `MFVideoInterlace_Progressive = 2`.
+    let interlace = unsafe { media_type.GetUINT32(&MF_MT_INTERLACE_MODE) }.unwrap_or(2);
+    matches!(interlace, 0 | 2)
+}
+
 fn build_reader(
     lib: &Library,
     source: &IMFMediaSource,
     decode: &Decode,
+    advanced_video: bool,
     video: Option<u32>,
     audio: Option<u32>,
 ) -> Result<IMFSourceReader, String> {
-    let reader = create_raw_reader(lib, source, decode)?;
+    let reader = create_raw_reader_with_processing(lib, source, decode, advanced_video)?;
     // SAFETY: stream selection and type negotiation on the fresh reader this thread owns.
     unsafe {
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
@@ -418,6 +437,7 @@ fn build_reader(
 pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, decode: Decode, audio: bool) -> Result<Opened, String> {
     struct Setup {
         raw: IMFSourceReader,
+        advanced_video: bool,
         video: Option<u32>,
         picture: Option<Picture>,
         audio: Option<u32>,
@@ -425,8 +445,8 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
         has_sound: bool,
         duration: f64,
     }
-    let setup = (|| -> Result<Setup, String> {
-        let reader = create_raw_reader(lib, &source, &decode)?;
+    let configure = |advanced_video: bool| -> Result<Setup, String> {
+        let reader = create_raw_reader_with_processing(lib, &source, &decode, advanced_video)?;
         // SAFETY: stream selection and type negotiation on the reader this thread made.
         unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
@@ -438,8 +458,12 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
                     wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf_message)?;
                     wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(mf_message)?;
                     reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
+                    let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
+                    if !advanced_video && !is_progressive_nv12(&current) {
+                        return Err("interlaced video requires advanced video processing".into());
+                    }
                     cap_decoder_threads(&reader, index);
-                    (Some(index), Some(picture(&reader.GetCurrentMediaType(index).map_err(mf_message)?)?))
+                    (Some(index), Some(picture(&current)?))
                 }
                 None if kind == Kind::Video => return Err("no playable video track".into()),
                 None => (None, None),
@@ -458,17 +482,26 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
                 None => (None, None),
             };
             let duration = duration(&reader);
-            Ok(Setup { raw: reader, video, picture, audio, sound, has_sound, duration })
+            Ok(Setup { raw: reader, advanced_video, video, picture, audio, sound, has_sound, duration })
         }
-    })();
+    };
+    // Try direct progressive NV12 first to avoid loading the XVP video-processor MFT (`msvproc.dll`)
+    // and its extra texture pool on common 8-bit progressive H.264/HEVC streams; fall back to
+    // `MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING` for 10-bit (P010), YUY2, or interlaced clips.
+    let setup = if kind == Kind::Video {
+        configure(false).or_else(|_| configure(true))
+    } else {
+        configure(false)
+    };
     match setup {
-        Ok(Setup { raw, video, picture, audio, sound, has_sound, duration }) => {
+        Ok(Setup { raw, advanced_video, video, picture, audio, sound, has_sound, duration }) => {
             let reader = Reader {
                 lib,
                 reader: Some(raw),
                 source,
                 demand: None,
                 decode,
+                advanced_video,
                 video,
                 audio,
                 state: ReaderState::Fresh,
@@ -669,8 +702,12 @@ pub(super) fn seek(reader: &mut Reader, seconds: f64) -> Result<(), String> {
     let raw = reader.reader.as_ref().ok_or("no active source reader")?;
     let at = PropVariant::from_i64(super::machine::seconds_to_mf_ticks(seconds));
     // SAFETY: `raw` is live and `at` is a valid `VT_I8` `PropVariant` cleared on drop.
-    unsafe { raw.SetCurrentPosition(&Guid::default(), &at) }
-        .map_err(|e| format!("seek: {}", hr_message(e)))
+    let result = unsafe { raw.SetCurrentPosition(&Guid::default(), &at) }
+        .map_err(|e| format!("seek: {}", hr_message(e)));
+    if let Some(demand) = &reader.demand {
+        demand.idle();
+    }
+    result
 }
 
 /// One read: the stream it came from, its flags, its time in seconds and the sample, if any.

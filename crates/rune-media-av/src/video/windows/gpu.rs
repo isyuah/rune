@@ -6,19 +6,27 @@
 
 #![allow(unsafe_code)]
 
+use super::layer::input_space;
 use super::mf::{self, Picture};
 use crate::lock::lock;
 use crate::native_surface::windows::{DecodedPlanes, VideoFences, device_generation, presenting_device};
+use crate::win_com::d3d11_video::{
+    D3D11_TEX2D_VPIV, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+};
 use std::sync::{Arc, Mutex};
 use rune_gpu::win_com::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_RESOURCE_MISC_SHARED,
     D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D12_FENCE_FLAG_NONE, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC, DxWrapper, HResult, ID3D11Device,
-    ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D, ID3D12Device, ID3D12Fence,
-    ID3D12Resource, IDXGIResource1, SendCom, hr_message,
+    D3D12_FENCE_FLAG_NONE, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC, DxWrapper, HResult,
+    ID3D11Device, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D, ID3D12Device,
+    ID3D12Fence, ID3D12Resource, IDXGIDevice3, IDXGIResource1, SendCom, hr_message,
 };
 use crate::win_com::mf::IMFDXGIDeviceManager;
-use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID};
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, LUID, RECT};
 
 /// Pictures a player's ring holds: the few the decoder runs ahead, the one on screen, one the GPU
 /// may still be reading and a spare.
@@ -69,6 +77,38 @@ pub(super) fn device() -> Result<Arc<Device>, String> {
     drop(slot);
     drop(prev);
     Ok(device)
+}
+
+/// Flushes deferred D3D11 destructions and asks DXGI to trim driver caches on the shared decoder
+/// device when a decoder parks or closes. If no other decoder holds a reference to the shared
+/// D3D11 device, also drop the cached device so driver-owned DXVA pools are completely reclaimed
+/// while no video is decoding.
+pub(super) fn trim_device_after_teardown() {
+    let dropped_device = {
+        let mut slot = lock(&DEVICE);
+        if slot.as_ref().is_some_and(|d| Arc::strong_count(d) == 1) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    let device = dropped_device.or_else(|| lock(&DEVICE).clone());
+    let Some(device) = device else { return };
+    {
+        let ctx = lock(&device.context);
+        // SAFETY: `ctx` is serialized by `device.context`; clearing state and flushing executes
+        // D3D11's deferred resource destructions for dropped DXVA decoders and shared rings.
+        unsafe {
+            ctx.ClearState();
+            ctx.Flush();
+        }
+    }
+    if let Ok(dxgi) = device.device.cast::<IDXGIDevice3>() {
+        // SAFETY: `IDXGIDevice3::Trim` is safe on any live D3D11 device; releases driver-cached
+        // internal surfaces/heaps without invalidating live resources.
+        unsafe { dxgi.Trim() };
+    }
+    drop(device);
 }
 
 /// Drops the kept decoder device once Rune's device under it is removed: it holds that device.
@@ -143,10 +183,211 @@ fn publish_slot(
     Ok(next)
 }
 
+/// Drawn physical bounds and explicit ceiling for hardware GPU downscaling of shared `Ring` slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OutputHint {
+    pub drawn_px: Option<(u32, u32)>,
+    pub max_output_px: Option<(u32, u32)>,
+}
+
+/// Default initial cap for wallpapers before the first draw reports `drawn_px`, preventing a 4K
+/// shared-texture allocation spike during preload before window dimensions are observed.
+const WALLPAPER_PRELOAD_LONG: u32 = 1920;
+const WALLPAPER_PRELOAD_SHORT: u32 = 1080;
+
+/// Rounds `value` up to an even pixel dimension in `2..=(max & !1)` for NV12 4:2:0 chroma alignment.
+fn even_clamp(value: u32, max: u32) -> u32 {
+    let max_even = (max & !1).max(2);
+    (value.saturating_add(1) & !1).clamp(2, max_even)
+}
+
+/// Maximum source-oriented NV12 dimensions permitted by `hint.max_output_px` (never upscaling).
+fn max_ceiling(crop: (u32, u32, u32, u32), swaps_axes: bool, max_output_px: Option<(u32, u32)>) -> (u32, u32) {
+    let (_, _, src_w, src_h) = crop;
+    let Some((mw, mh)) = max_output_px.filter(|&(w, h)| w > 0 && h > 0) else {
+        return (src_w, src_h);
+    };
+    let (mw, mh) = if swaps_axes { (mh, mw) } else { (mw, mh) };
+    let scale = (f64::from(mw) / f64::from(src_w))
+        .min(f64::from(mh) / f64::from(src_h))
+        .min(1.0);
+    if scale >= 0.99 {
+        return (src_w, src_h);
+    }
+    let w = even_clamp((f64::from(src_w) * scale).ceil() as u32, src_w);
+    let h = even_clamp((f64::from(src_h) * scale).ceil() as u32, src_h);
+    if w >= src_w && h >= src_h { (src_w, src_h) } else { (w, h) }
+}
+
+/// Target NV12 dimensions for `Ring` slots given source `crop`, orientation, `wallpaper` mode,
+/// and the latest [`OutputHint`]. Always preserves source aspect ratio, aligns to even NV12
+/// dimensions, and never upscales past `crop`.
+pub(super) fn desired_output_size(
+    crop: (u32, u32, u32, u32),
+    swaps_axes: bool,
+    wallpaper: bool,
+    hint: OutputHint,
+) -> (u32, u32) {
+    let (_, _, src_w, src_h) = crop;
+    if src_w < 4 || src_h < 4 {
+        return (src_w, src_h);
+    }
+    let orient_pair = |(w, h): (u32, u32)| if swaps_axes { (h, w) } else { (w, h) };
+    let mut scale = if let Some(drawn) = hint.drawn_px.filter(|&(w, h)| w > 0 && h > 0) {
+        let (dw, dh) = orient_pair(drawn);
+        // Cover-fit scale guarantees >= 1:1 physical pixels for both `SurfaceFit::Fill` and `Fit`.
+        (f64::from(dw) / f64::from(src_w))
+            .max(f64::from(dh) / f64::from(src_h))
+            .min(1.0)
+    } else if wallpaper {
+        let (cap_w, cap_h) = if src_w >= src_h {
+            (WALLPAPER_PRELOAD_LONG, WALLPAPER_PRELOAD_SHORT)
+        } else {
+            (WALLPAPER_PRELOAD_SHORT, WALLPAPER_PRELOAD_LONG)
+        };
+        (f64::from(cap_w) / f64::from(src_w))
+            .min(f64::from(cap_h) / f64::from(src_h))
+            .min(1.0)
+    } else {
+        1.0
+    };
+    if let Some(max_px) = hint.max_output_px.filter(|&(w, h)| w > 0 && h > 0) {
+        let (mw, mh) = orient_pair(max_px);
+        let cap_scale = (f64::from(mw) / f64::from(src_w))
+            .min(f64::from(mh) / f64::from(src_h))
+            .min(1.0);
+        scale = scale.min(cap_scale);
+    }
+    if scale >= 0.99 {
+        return (src_w, src_h);
+    }
+    let out_w = even_clamp((f64::from(src_w) * scale).ceil() as u32, src_w);
+    let out_h = even_clamp((f64::from(src_h) * scale).ceil() as u32, src_h);
+    if out_w >= src_w && out_h >= src_h { (src_w, src_h) } else { (out_w, out_h) }
+}
+
+/// Hysteresis for resizing a live `Ring`: grows immediately with ~12.5% headroom (clamped to
+/// `ceiling`) so enlarging a window stays crisp without reallocating on every pixel, and shrinks
+/// only when pixel area drops by at least 25% (or when `ceiling` drops below `current`).
+pub(super) fn reconcile_output_size(
+    current: (u32, u32),
+    desired: (u32, u32),
+    ceiling: (u32, u32),
+) -> (u32, u32) {
+    if desired == current {
+        return current;
+    }
+    if current.0 > ceiling.0 || current.1 > ceiling.1 {
+        return (desired.0.min(ceiling.0), desired.1.min(ceiling.1));
+    }
+    if desired.0 > current.0 || desired.1 > current.1 {
+        let grown_w = desired.0.saturating_add(desired.0 / 8).max(desired.0.saturating_add(64));
+        let grown_h = desired.1.saturating_add(desired.1 / 8).max(desired.1.saturating_add(64));
+        let scale = (f64::from(grown_w) / f64::from(ceiling.0.max(2)))
+            .max(f64::from(grown_h) / f64::from(ceiling.1.max(2)))
+            .min(1.0);
+        if scale >= 0.99 {
+            return ceiling;
+        }
+        let w = even_clamp((f64::from(ceiling.0) * scale).ceil() as u32, ceiling.0);
+        let h = even_clamp((f64::from(ceiling.1) * scale).ceil() as u32, ceiling.1);
+        return if w >= ceiling.0 && h >= ceiling.1 { ceiling } else { (w, h) };
+    }
+    let cur_area = u64::from(current.0) * u64::from(current.1);
+    let new_area = u64::from(desired.0) * u64::from(desired.1);
+    if new_area.saturating_mul(4) <= cur_area.saturating_mul(3) {
+        desired
+    } else {
+        current
+    }
+}
+
+/// Hardware D3D11 video processor that downscales decoded NV12 textures directly into smaller
+/// shared NV12 `Ring` slots in the source picture's exact YCbCr color space.
+struct Scaler {
+    video: ID3D11VideoDevice,
+    context: SendCom<ID3D11VideoContext1>,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+}
+
+impl Scaler {
+    fn new(device: &Device, picture: &Picture, output: (u32, u32)) -> Result<Self, String> {
+        let (x, y, w, h) = picture.crop;
+        let rate = DXGI_RATIONAL {
+            Numerator: (1.0 / picture.frame().max(1e-3)).round() as u32,
+            Denominator: 1,
+        };
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: rate,
+            InputWidth: picture.coded.0,
+            InputHeight: picture.coded.1,
+            OutputFrameRate: rate,
+            OutputWidth: output.0,
+            OutputHeight: output.1,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        // SAFETY: live D3D11 device/context; immediate-context calls hold `device.context` lock.
+        unsafe {
+            let video: ID3D11VideoDevice = device.device.cast().map_err(|_| "no video processor")?;
+            let enumerator = video
+                .CreateVideoProcessorEnumerator(&desc)
+                .map_err(|e| hr_err_cold("ring video processor", &e))?;
+            let processor = video
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(|e| hr_err_cold("ring video processor", &e))?;
+            let space = input_space(picture);
+            let source = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
+            let target = RECT { left: 0, top: 0, right: output.0 as i32, bottom: output.1 as i32 };
+            let context = {
+                let ctx = lock(&device.context);
+                let vc: ID3D11VideoContext1 = ctx.cast().map_err(|_| "no video processor context")?;
+                vc.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+                vc.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+                vc.VideoProcessorSetStreamColorSpace1(&processor, 0, space);
+                // Keep exact original YCbCr matrix/range so D3D12 shader samples unchanged colors.
+                vc.VideoProcessorSetOutputColorSpace1(&processor, space);
+                vc.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
+                vc.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&target));
+                vc.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target));
+                SendCom::from_wrapper(vc)
+            };
+            Ok(Self { video, context, enumerator, processor })
+        }
+    }
+
+    fn output_view(&self, texture: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorOutputView, String> {
+        let out = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        // SAFETY: `texture` is a live NV12 `RENDER_TARGET` texture on the same D3D11 device.
+        unsafe { self.video.CreateVideoProcessorOutputView(texture, &self.enumerator, &out) }
+            .map_err(|e| hr_err_cold("ring video output view", &e))
+    }
+
+    /// Creates a transient input view for `source[index]`. Never cached: retaining an
+    /// `ID3D11VideoProcessorInputView` holds a strong COM reference to Media Foundation's DXVA
+    /// decoder texture array across frames and across decoder teardown.
+    fn input_view(&self, source: &ID3D11Texture2D, index: u32) -> Result<ID3D11VideoProcessorInputView, String> {
+        let mut desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        desc.Anonymous.Texture2D = D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: index };
+        // SAFETY: `source` is a live decoder texture on this device.
+        unsafe { self.video.CreateVideoProcessorInputView(source, &self.enumerator, &desc) }
+            .map_err(|e| hr_err_cold("ring video input view", &e))
+    }
+}
+
 /// One texture of the ring.
 struct Slot {
     texture: ID3D11Texture2D,
     planes: Arc<DecodedPlanes>,
+    output_view: Option<ID3D11VideoProcessorOutputView>,
     /// The fence value of the picture last written into it.
     value: u64,
 }
@@ -168,7 +409,8 @@ fn pack_nv12_into(scratch: &mut Vec<u8>, y: &[u8], uv: &[u8]) {
     scratch.extend_from_slice(uv);
 }
 
-/// A player's shared NV12 textures, the size of its pictures.
+/// A player's shared NV12 textures, sized to the picture's crop or hardware-downscaled to match
+/// the drawn/capped output bounds.
 pub(super) struct Ring {
     device: Arc<Device>,
     slots: Vec<Slot>,
@@ -176,7 +418,11 @@ pub(super) struct Ring {
     fences: Arc<VideoFences>,
     ready: ID3D11Fence,
     value: u64,
-    crop: (u32, u32, u32, u32),
+    picture: Picture,
+    wallpaper: bool,
+    output: (u32, u32),
+    scaler: Option<Scaler>,
+    scaler_refused: bool,
     /// Reusable `[Y | UV]` staging buffer for synchronous software-decoded `UpdateSubresource` uploads.
     upload_scratch: Vec<u8>,
 }
@@ -202,13 +448,19 @@ impl Ring {
         same
     }
 
-    pub(super) fn new(device: Arc<Device>, picture: &Picture, wallpaper: bool) -> Result<Self, String> {
+    pub(super) fn new(
+        device: Arc<Device>,
+        picture: &Picture,
+        wallpaper: bool,
+        hint: OutputHint,
+    ) -> Result<Self, String> {
         let limit = if wallpaper { 3 } else { RING };
         let shared = rune_gpu::d3d11_interop::create_shared_fence(&device.d3d12, &device.device5)?;
         // SAFETY: plain non-shared D3D12 fence on Rune's live device.
         let release: ID3D12Fence = unsafe { device.d3d12.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|e| hr_err_cold("fence", &e))?;
         let fences = Arc::new(VideoFences { ready: shared.d3d12, release });
+        let output = desired_output_size(picture.crop, picture.orient.swaps(), wallpaper, hint);
         Ok(Self {
             device,
             slots: Vec::with_capacity(limit),
@@ -216,9 +468,47 @@ impl Ring {
             fences,
             ready: shared.d3d11,
             value: 0,
-            crop: picture.crop,
+            picture: *picture,
+            wallpaper,
+            output,
+            scaler: None,
+            scaler_refused: false,
             upload_scratch: Vec::new(),
         })
+    }
+
+    #[inline]
+    pub(super) fn is_scaled(&self) -> bool {
+        !self.scaler_refused && self.output != (self.picture.crop.2, self.picture.crop.3)
+    }
+
+    #[inline]
+    pub(super) fn output_size(&self) -> (u32, u32) {
+        self.output
+    }
+
+    /// Updates target slot dimensions when the window resizes or `max_output_size` changes.
+    /// In-flight `Arc<DecodedPlanes>` stay alive until D3D12 finishes reading them.
+    pub(super) fn update_output(&mut self, hint: OutputHint) {
+        if self.scaler_refused {
+            return;
+        }
+        let swaps = self.picture.orient.swaps();
+        let desired = desired_output_size(self.picture.crop, swaps, self.wallpaper, hint);
+        let ceiling = max_ceiling(self.picture.crop, swaps, hint.max_output_px);
+        let next = reconcile_output_size(self.output, desired, ceiling);
+        if next != self.output {
+            self.slots.clear();
+            self.scaler = None;
+            self.output = next;
+        }
+    }
+
+    fn fallback_unscaled(&mut self) {
+        self.scaler_refused = true;
+        self.scaler = None;
+        self.slots.clear();
+        self.output = (self.picture.crop.2, self.picture.crop.3);
     }
 
     /// Whether a picture could be written now: a slot is free, or there's room for another.
@@ -242,8 +532,31 @@ impl Ring {
         if self.slots.len() == self.limit {
             return Ok(None);
         }
-        let (_, _, w, h) = self.crop;
-        self.slots.push(slot(&self.device, &self.fences, w, h)?);
+        if self.is_scaled() {
+            if self.scaler.is_none() {
+                match Scaler::new(&self.device, &self.picture, self.output) {
+                    Ok(scaler) => self.scaler = Some(scaler),
+                    Err(_) => self.fallback_unscaled(),
+                }
+            }
+            if let Some(scaler) = &self.scaler {
+                let (w, h) = self.output;
+                match slot(&self.device, &self.fences, w, h, true)
+                    .and_then(|mut s| {
+                        s.output_view = Some(scaler.output_view(&s.texture)?);
+                        Ok(s)
+                    })
+                {
+                    Ok(s) => {
+                        self.slots.push(s);
+                        return Ok(Some(self.slots.len() - 1));
+                    }
+                    Err(_) => self.fallback_unscaled(),
+                }
+            }
+        }
+        let (_, _, w, h) = self.picture.crop;
+        self.slots.push(slot(&self.device, &self.fences, w, h, false)?);
         Ok(Some(self.slots.len() - 1))
     }
 
@@ -256,9 +569,47 @@ impl Ring {
         }
     }
 
-    /// Copies a decoder texture (array slice `index`) into slot `i` on the GPU.
+    /// Copies or hardware-downscales a decoder texture (array slice `index`) into slot `i` on the GPU.
     pub(super) fn copy(&mut self, i: usize, source: &ID3D11Texture2D, index: u32) -> Result<(Arc<DecodedPlanes>, u64), String> {
-        let (x, y, w, h) = self.crop;
+        if self.is_scaled() {
+            let blitted = (|| -> Result<Option<(Arc<DecodedPlanes>, u64)>, String> {
+                let Some(scaler) = &self.scaler else { return Ok(None) };
+                let input = scaler.input_view(source, index)?;
+                let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: 1,
+                    pInputSurface: input.as_raw(),
+                    ..Default::default()
+                };
+                let next = self.value + 1;
+                let slot = &mut self.slots[i];
+                let Some(output_view) = slot.output_view.as_ref() else { return Ok(None) };
+                let ctx = lock(&self.device.context);
+                // SAFETY: `input` and `output_view` are live views on this device, and `ctx`
+                // serializes all immediate-context operations through `Signal` + `Flush`.
+                unsafe { scaler.context.VideoProcessorBlt(&scaler.processor, output_view, 0, &[stream]) }
+                    .map_err(|e| hr_err_cold("ring scale picture", &e))?;
+                let signaled = unsafe { ctx.Signal(&self.ready, next) };
+                let value = publish_slot(&mut self.value, &mut slot.value, next, signaled)?;
+                unsafe { ctx.Flush() };
+                drop(input);
+                Ok(Some((slot.planes.clone(), value)))
+            })();
+            match blitted {
+                Ok(Some(res)) => return Ok(res),
+                Ok(None) | Err(_) => {
+                    // Fall back seamlessly to unscaled `CopySubresourceRegion`.
+                    self.fallback_unscaled();
+                    let (_, _, w, h) = self.picture.crop;
+                    self.slots.push(slot(&self.device, &self.fences, w, h, false)?);
+                    return self.copy_unscaled(0, source, index);
+                }
+            }
+        }
+        self.copy_unscaled(i, source, index)
+    }
+
+    fn copy_unscaled(&mut self, i: usize, source: &ID3D11Texture2D, index: u32) -> Result<(Arc<DecodedPlanes>, u64), String> {
+        let (x, y, w, h) = self.picture.crop;
         let area = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
         let next = self.value + 1;
         let slot = &mut self.slots[i];
@@ -276,11 +627,18 @@ impl Ring {
 
     /// Uploads packed NV12 planes (a software decoder's picture) into slot `i`.
     pub(super) fn upload(&mut self, i: usize, frame: &crate::native_surface::ByteFrame) -> Result<(Arc<DecodedPlanes>, u64), String> {
+        let mut slot_idx = i;
+        if self.output != (frame.width, frame.height) || self.slots[slot_idx].planes.size != [frame.width, frame.height] {
+            self.fallback_unscaled();
+            self.output = (frame.width, frame.height);
+            self.slots.push(slot(&self.device, &self.fences, frame.width, frame.height, false)?);
+            slot_idx = 0;
+        }
         let w = frame.width as usize;
         // D3D11 takes an NV12 subresource as one block: the chroma rows follow the luma rows.
         pack_nv12_into(&mut self.upload_scratch, &frame.planes[0], &frame.planes[1]);
         let next = self.value + 1;
-        let slot = &mut self.slots[i];
+        let slot = &mut self.slots[slot_idx];
         let ctx = lock(&self.device.context);
         // SAFETY: `self.upload_scratch` holds `height * 1.5` rows of `w` bytes (the texture's
         // layout), and `UpdateSubresource` consumes it synchronously before returning.
@@ -296,7 +654,12 @@ impl Ring {
 }
 
 /// A shared NV12 texture made on D3D11 and opened on Rune's D3D12 device.
-fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32) -> Result<Slot, String> {
+fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32, render_target: bool) -> Result<Slot, String> {
+    let bind_flags = if render_target {
+        D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0
+    } else {
+        D3D11_BIND_SHADER_RESOURCE.0
+    };
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
@@ -305,7 +668,7 @@ fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32) -> Result<Sl
         Format: DXGI_FORMAT_NV12,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        BindFlags: bind_flags as u32,
         CPUAccessFlags: 0,
         MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
     };
@@ -325,7 +688,7 @@ fn slot(device: &Device, fences: &Arc<VideoFences>, w: u32, h: u32) -> Result<Sl
             fences: fences.clone(),
             device: device.d3d12.as_raw() as usize,
         });
-        Ok(Slot { texture, planes, value: UNREAD })
+        Ok(Slot { texture, planes, output_view: None, value: UNREAD })
     }
 }
 

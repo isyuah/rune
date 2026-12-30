@@ -12,7 +12,7 @@ mod format;
 
 use self::format::PendingAudio;
 use super::audio::{self, Output, Queue};
-use super::gpu::{self, Ring};
+use super::gpu::{self, OutputHint, Ring};
 use super::inbox::{Decoded, Inbox, News, Pic, Pipe};
 use super::layer::Layer;
 use super::machine::Anchor;
@@ -84,6 +84,8 @@ pub(super) struct Job {
     pub sound: Option<f32>,
     /// Requested WASAPI render endpoint ID, or `None` to follow the system default output.
     pub output_device: Option<String>,
+    /// Initial drawn/capped output pixel hint for GPU ring scaling.
+    pub output_hint: OutputHint,
     /// Wakes the windows drawing the clip (news, or a picture after a wait).
     pub notify: Box<dyn Fn() + Send>,
     /// The clock audio follows.
@@ -94,7 +96,7 @@ pub(super) struct Job {
 
 /// Starts a decoder thread; it runs until `stop` or parking.
 pub(super) fn start(job: Job) -> Arc<Pipe> {
-    let pipe = Pipe::new(Inbox { looping: job.looping, sound: job.sound, output_device: job.output_device.clone(), touched: Some(rune_core::time::now()), ..Inbox::default() });
+    let pipe = Pipe::new(Inbox { looping: job.looping, sound: job.sound, output_device: job.output_device.clone(), output_hint: job.output_hint, touched: Some(rune_core::time::now()), ..Inbox::default() });
     let thread_pipe = pipe.clone();
     let spawned = std::thread::Builder::new().name("rune-video-decode".into()).spawn(move || {
         let _com = ComGuard::enter();
@@ -197,7 +199,14 @@ fn run(pipe: &Pipe, job: Job) {
     rune_core::marks::mark("video.opened");
     pipe.lock().news.push(News::Opened(d.facts));
     (job.notify)();
-    match d.decode(pipe, &job) {
+    let result = d.decode(pipe, &job);
+    let had_gpu = d.facts.gpu;
+    // Drop ring/layer/reader explicitly before trimming D3D11 deferred destructions.
+    drop(d);
+    if had_gpu {
+        gpu::trim_device_after_teardown();
+    }
+    match result {
         Err(e) if e == DEVICE_CHANGED || gpu::lost_since(generation) => {
             if logging() {
                 log!("Rune's GPU device changed: the clip opens again on the new one");
@@ -214,9 +223,11 @@ fn run(pipe: &Pipe, job: Job) {
 }
 
 struct Decoder {
+    // Drop `layer` and `ring` before `reader` so no D3D11 views outlive the MF source reader.
+    layer: Option<Layer>,
+    ring: Option<Ring>,
     reader: mf::Reader,
     facts: Facts,
-    ring: Option<Ring>,
     audio_queue: Option<Queue>,
     output: Option<Output>,
     pending_audio: VecDeque<PendingAudio>,
@@ -231,7 +242,6 @@ struct Decoder {
     /// For `RUNE_VIDEO_LOG`: microseconds to open, and each step's.
     opened_us: u128,
     steps: String,
-    layer: Option<Layer>,
     /// When the layer last presented a picture (`superseded`).
     presented_at: Option<Instant>,
     /// Decoding on the CPU only because Rune had no GPU yet when the clip opened: once it has one,
@@ -277,7 +287,7 @@ impl Decoder {
         let picture = opened.picture;
         let awaiting_gpu = !software && device.is_none() && picture.is_some() && crate::native_surface::windows::presenting_device().is_none();
         let ring = match (&device, &picture) {
-            (Some(device), Some(picture)) => Some(Ring::new(device.clone(), picture, job.wallpaper)?),
+            (Some(device), Some(picture)) => Some(Ring::new(device.clone(), picture, job.wallpaper, job.output_hint)?),
             _ => None,
         };
         let hardware = false;
@@ -412,6 +422,9 @@ impl Decoder {
                         continue;
                     }
                     self.follow_layer(&mut s);
+                    if let Some(ring) = &mut self.ring {
+                        ring.update_output(s.output_hint);
+                    }
                     self.reclaim(&mut s);
                     // Rune's GPU came after the clip opened on the CPU: it opens again on the GPU,
                     // at its picture, as for a replaced device.
@@ -496,11 +509,17 @@ impl Decoder {
                         s = pipe.lock();
                         continue;
                     }
-                    // A cold first draw can outlast PARK. A surface wallpaper with its one
-                    // frame queued only needs a take, seek, layer change or stop. A running
-                    // layer still presents on its own clock.
-                    if job.wallpaper && self.facts.gpu && !s.frames.is_empty()
-                        && (self.layer.is_none() || job.clock.get().is_none()) {
+                    // A cold first draw can outlast PARK, and reopening a parked 4K DXVA wallpaper
+                    // with an exact seek forces Media Foundation to decode from the prior keyframe
+                    // in a tight burst that inflates Shared write-combined memory by ~190 MiB.
+                    // Keep a surface wallpaper with its queued frame parked silently on
+                    // `wait_for_change` (zero CPU/IO) until take, seek, layer change, or close;
+                    // hidden-window working-set trim still reclaims resident RAM while minimized.
+                    if job.wallpaper
+                        && self.facts.gpu
+                        && !s.frames.is_empty()
+                        && self.layer.is_none()
+                    {
                         s = pipe.wait_for_change(s);
                         s.touched = Some(rune_core::time::now());
                         continue;
@@ -582,8 +601,15 @@ impl Decoder {
                             rune_core::marks::note("video.pictures", if self.facts.gpu { "gpu" } else { "cpu" });
                             if logging() {
                                 let f = &self.facts;
+                                let ring_info = self.ring.as_ref().map_or_else(
+                                    || "no-ring".to_owned(),
+                                    |r| {
+                                        let (w, h) = r.output_size();
+                                        format!("ring {w}x{h} scaled={}", r.is_scaled())
+                                    },
+                                );
                                 log!(
-                                    "{:?} opened in {} us ({}), first picture decoded at {} us; {} decoder, {} pictures",
+                                    "{:?} opened in {} us ({}), first picture decoded at {} us; {} decoder, {} pictures ({ring_info})",
                                     job.source, self.opened_us, self.steps, us(job.started), if f.hardware { "hardware" } else { "software" }, if f.gpu { "GPU" } else { "CPU" }
                                 );
                             }

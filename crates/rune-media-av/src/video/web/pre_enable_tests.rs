@@ -18,6 +18,8 @@ fn make_shared(kind: Kind, url: &str) -> Arc<Shared> {
         wakes: Mutex::new(Vec::new()),
         waker: WakerSlot::default(),
         notified: AtomicU64::new(0),
+        drawn_px: AtomicU64::new(0),
+        max_output_px: AtomicU64::new(0),
         native: Mutex::new(crate::video::backend::Native::default()),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         text_tracks: Default::default(),

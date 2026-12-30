@@ -210,6 +210,8 @@ impl Player {
             wakes: Mutex::new(Vec::new()),
             waker: WakerSlot::default(),
             notified: AtomicU64::new(0),
+            drawn_px: AtomicU64::new(0),
+            max_output_px: AtomicU64::new(0),
             native: Mutex::new(backend::Native::default()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             text_tracks: super::text_track::TextTrackSlot::default(),
@@ -221,6 +223,24 @@ impl Player {
             HEADLESS.with_borrow_mut(|h| h.audio.push(Arc::downgrade(&shared)));
         }
         Self { surface: NativeSurface::with_video_source(shared.clone()), shared }
+    }
+
+    /// Caps the maximum output pixel bounds `(max_width, max_height)` used by hardware GPU
+    /// video scaling rings (for example when playing a 4K wallpaper in a smaller window or
+    /// enforcing a 1080p ceiling). Preserves aspect ratio and never upscales; `None` removes
+    /// the explicit ceiling while still allowing display-sized scaling where supported.
+    pub fn set_max_output_size(&self, max_size: Option<(u32, u32)>) {
+        let packed = match max_size {
+            Some((w, h)) if w > 0 && h > 0 => (u64::from(w) << 32) | u64::from(h),
+            _ => 0,
+        };
+        let prev = self
+            .shared
+            .max_output_px
+            .swap(packed, std::sync::atomic::Ordering::Relaxed);
+        if prev != packed {
+            backend::apply(&self.shared);
+        }
     }
 
     pub fn source(&self) -> &MediaSource {

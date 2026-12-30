@@ -289,7 +289,7 @@ fn dxgi_color_space(space: LayerColorSpace) -> DXGI_COLOR_SPACE_TYPE {
 }
 
 /// The decoder's YCbCr encoding as DXGI names it.
-fn input_space(picture: &Picture) -> DXGI_COLOR_SPACE_TYPE {
+pub(super) fn input_space(picture: &Picture) -> DXGI_COLOR_SPACE_TYPE {
     dxgi_color_space(layer_input_space(picture.color.matrix, picture.format))
 }
 

@@ -47,6 +47,10 @@ pub struct Shared {
     pub(super) waker: WakerSlot,
     /// The generation windows last heard about.
     pub(super) notified: AtomicU64,
+    /// Packed `(width << 32) | height` physical drawn pixel bounds observed on live draws (`0` = unknown).
+    pub(super) drawn_px: AtomicU64,
+    /// Packed `(width << 32) | height` explicit maximum output pixel ceiling (`0` = uncapped).
+    pub(super) max_output_px: AtomicU64,
     pub(super) native: Mutex<backend::Native>,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(super) text_tracks: super::text_track::TextTrackSlot,
@@ -211,7 +215,15 @@ impl Shared {
                 let (active, decode) = self.pull_virtual(surface, now, drawn_px);
                 (active, None, decode)
             }
-            Clock::Display(target) => ((self.backend.pull)(self, surface, target), (self.backend.due)(self), Duration::ZERO),
+            Clock::Display(target) => {
+                if let Some((w, h)) = drawn_px.filter(|&(w, h)| w > 0 && h > 0) {
+                    let packed = (u64::from(w) << 32) | u64::from(h);
+                    if self.drawn_px.load(Ordering::Relaxed) != packed {
+                        self.drawn_px.store(packed, Ordering::Relaxed);
+                    }
+                }
+                ((self.backend.pull)(self, surface, target), (self.backend.due)(self), Duration::ZERO)
+            }
         };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let due = {

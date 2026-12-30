@@ -5,6 +5,7 @@
 
 use super::LayerSurface;
 use super::decoder::Facts;
+use super::gpu::OutputHint;
 use super::state::{EosEvent, EosPhase, LayerChannel, LayerEvent, step_eos, step_layer};
 use crate::lock::lock;
 use crate::native_surface::ByteFrame;
@@ -50,6 +51,8 @@ pub(super) struct Inbox {
     /// DirectComposition layer negotiation, surface handle, presentation status, and refusal
     /// state shared between the UI thread and the decoder thread.
     pub layer: LayerChannel<LayerSurface>,
+    /// Drawn and explicit maximum output pixel bounds for GPU ring downscaling.
+    pub output_hint: OutputHint,
 }
 
 pub(super) enum News {

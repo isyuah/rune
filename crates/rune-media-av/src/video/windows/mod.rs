@@ -39,6 +39,7 @@ use super::*;
 use crate::lock::lock;
 use crate::video::phases::sanitize_non_neg;
 use decoder::{Facts, Job};
+use gpu::OutputHint;
 use inbox::{Decoded, News, Pic, Pick, Pipe, SeekAsk};
 use machine::{Effect, Event, Phase};
 #[cfg(test)]
@@ -215,6 +216,20 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, target: Instan
     active
 }
 
+fn unpack_px(packed: u64) -> Option<(u32, u32)> {
+    let w = (packed >> 32) as u32;
+    let h = packed as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn output_hint(shared: &Shared) -> OutputHint {
+    use std::sync::atomic::Ordering;
+    OutputHint {
+        drawn_px: unpack_px(shared.drawn_px.load(Ordering::Relaxed)),
+        max_output_px: unpack_px(shared.max_output_px.load(Ordering::Relaxed)),
+    }
+}
+
 impl Native {
     /// Steps the phase and carries out what it asks.
     fn event(&mut self, shared: &Arc<Shared>, c: &Control, event: Event) {
@@ -266,6 +281,7 @@ impl Native {
             looping: c.looping,
             sound: (!c.muted).then_some(c.volume),
             output_device: c.output_device.clone(),
+            output_hint: output_hint(shared),
             notify: Box::new(move || {
                 let Some(shared) = weak.upgrade() else { return };
                 match shared.kind {
@@ -405,13 +421,16 @@ impl Native {
             // had just opened and deselected the audio stream, which reads from the clip's
             // start when it's selected again.
             let sound = if self.facts.is_some() { self.sounding(c).then_some(c.volume) } else { inbox.sound };
+            let hint = output_hint(shared);
             if inbox.looping != c.looping
                 || inbox.sound != sound
                 || inbox.output_device != c.output_device
+                || inbox.output_hint != hint
             {
                 inbox.looping = c.looping;
                 inbox.sound = sound;
                 inbox.output_device = c.output_device.clone();
+                inbox.output_hint = hint;
                 drop(inbox);
                 pipe.poke();
             }

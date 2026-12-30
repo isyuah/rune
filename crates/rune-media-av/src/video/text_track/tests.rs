@@ -21,6 +21,8 @@ fn bare_player(kind: Kind) -> Player {
         wakes: Mutex::new(Vec::new()),
         waker: WakerSlot::default(),
         notified: AtomicU64::new(0),
+        drawn_px: AtomicU64::new(0),
+        max_output_px: AtomicU64::new(0),
         native: Mutex::new(backend::Native::default()),
         text_tracks: TextTrackSlot::default(),
         backend: &BACKEND,

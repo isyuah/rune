@@ -159,3 +159,66 @@ fn pack_nv12_into_shrinks_only_above_hysteresis_and_floor() {
     assert_eq!(&floored[..12], &[7u8; 12]);
     assert_eq!(&floored[12..], &[9u8; 4]);
 }
+
+#[test]
+fn desired_output_size_scales_4k_wallpaper_to_drawn_cover_and_respects_ceiling() {
+    let uhd = (0, 0, 3840, 2160);
+    // Preload before first draw caps 4K wallpaper to 1080p instead of allocating 4K slots.
+    assert_eq!(desired_output_size(uhd, false, true, OutputHint::default()), (1920, 1080));
+    // Non-wallpaper stays full resolution until drawn_px or max_output_px is observed.
+    assert_eq!(desired_output_size(uhd, false, false, OutputHint::default()), (3840, 2160));
+    // Cover-fit for 1340x840 window keeps >= 1:1 physical pixels on both axes (even aligned).
+    let cover = desired_output_size(
+        uhd,
+        false,
+        true,
+        OutputHint { drawn_px: Some((1340, 840)), max_output_px: None },
+    );
+    assert_eq!(cover, (1494, 840));
+    assert_eq!(cover.0 % 2, 0);
+    assert_eq!(cover.1 % 2, 0);
+    // Explicit max_output_px caps even a fullscreen 4K window.
+    assert_eq!(
+        desired_output_size(
+            uhd,
+            false,
+            true,
+            OutputHint { drawn_px: Some((3840, 2160)), max_output_px: Some((1920, 1080)) },
+        ),
+        (1920, 1080),
+    );
+    // Never upscales a 1080p clip drawn into a 4K window.
+    let fhd = (0, 0, 1920, 1080);
+    assert_eq!(
+        desired_output_size(
+            fhd,
+            false,
+            true,
+            OutputHint { drawn_px: Some((3840, 2160)), max_output_px: None },
+        ),
+        (1920, 1080),
+    );
+    // Portrait 90-degree rotated clip swaps drawn axes before computing cover scale.
+    let rot = desired_output_size(
+        uhd,
+        true,
+        true,
+        OutputHint { drawn_px: Some((840, 1340)), max_output_px: None },
+    );
+    assert_eq!(rot, (1494, 840));
+}
+
+#[test]
+fn reconcile_output_size_applies_headroom_on_growth_and_hysteresis_on_shrink() {
+    let ceiling = (3840, 2160);
+    // Minor shrink (< 25% area drop) keeps current ring to avoid thrashing.
+    assert_eq!(reconcile_output_size((1920, 1080), (1760, 990), ceiling), (1920, 1080));
+    // Larger shrink (>= 25% area drop, e.g. 1080p preload -> 1494x840 window) shrinks cleanly.
+    assert_eq!(reconcile_output_size((1920, 1080), (1494, 840), ceiling), (1494, 840));
+    // Growth adds headroom while staying within explicit ceiling.
+    let grown = reconcile_output_size((1494, 840), (1600, 900), (1920, 1080));
+    assert!(grown.0 >= 1600 && grown.0 <= 1920);
+    assert!(grown.1 >= 900 && grown.1 <= 1080);
+    // Lowering the explicit ceiling below current size clamps immediately.
+    assert_eq!(reconcile_output_size((2560, 1440), (1920, 1080), (1920, 1080)), (1920, 1080));
+}
