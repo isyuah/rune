@@ -225,7 +225,8 @@ impl Dx12MemoryAllocator {
                 let (block_index, range, recycled, heap) = if let Some(found) = chosen {
                     found
                 } else {
-                    let capacity = placement::block_size(vec.len(), info.SizeInBytes);
+                    let live_blocks = vec.iter().filter(|b| b.is_some()).count();
+                    let capacity = placement::block_size(live_blocks, info.SizeInBytes);
                     let mut fresh = PlacedBlock::new(device, class, capacity)?;
                     let (range, recycled) = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
                         Dx12Error::OutOfMemory("resource exceeds placed block".into())
@@ -318,6 +319,27 @@ impl Dx12MemoryAllocator {
             }
         }
         drop(retired_heap);
+    }
+
+    /// Drops completely empty placed `DEFAULT` heaps across all heap classes outside the lock so
+    /// idle apps release unused VRAM/UMA heap blocks back to D3D12.
+    pub(crate) fn trim_unused(&self) {
+        let mut retired = Vec::new();
+        {
+            let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+            let pools = &mut *pools;
+            for vec in [&mut pools.buffers, &mut pools.textures, &mut pools.rtds] {
+                for slot in vec.iter_mut() {
+                    if slot.as_ref().is_some_and(|block| block.live_bytes == 0) {
+                        retired.push(slot.take());
+                    }
+                }
+                while vec.last().is_some_and(Option::is_none) {
+                    vec.pop();
+                }
+            }
+        }
+        drop(retired);
     }
     /// Drops empty placed `DEFAULT` heaps strictly outside `self.pools`.
     pub(crate) fn trim(&self) {

@@ -421,6 +421,12 @@ pub fn set_pipeline_cache(enabled: bool) {
     apply_pipeline_cache(enabled, rune_render_core::choose_pipeline_cache, invalidate_prewarm_for_pipeline_cache);
 }
 
+/// Sets a stable process-wide app identity for Rune's persistent on-disk pipeline cache so
+/// relocated or version-upgraded executables reuse the same compiled DX12/Vulkan/Metal cache.
+pub fn set_pipeline_cache_app_id(id: &str) {
+    rune_render_core::set_pipeline_cache_app_id(id);
+}
+
 /// Updates the pipeline cache flag before invalidating any prewarmed or parked GPU so a
 /// recreated device always reads the new setting.
 #[doc(hidden)] pub fn apply_pipeline_cache(

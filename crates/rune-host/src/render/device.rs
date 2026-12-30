@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use policy::{
     clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
     set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
-    set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
+    set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache, set_pipeline_cache_app_id,
 };
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use policy::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};

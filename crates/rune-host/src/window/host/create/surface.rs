@@ -132,7 +132,7 @@ impl Host {
             rt.images.invalidate();
         }
         self.sync_gpu_adapter_info(None);
-        crate::window::rest::maybe_trim_heap();
+        crate::window::rest::maybe_trim_heap_hidden();
     }
 
     #[allow(unsafe_code)]

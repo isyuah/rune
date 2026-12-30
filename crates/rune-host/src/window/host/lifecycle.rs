@@ -756,7 +756,11 @@ impl Host {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = rest_before;
-        crate::window::rest::maybe_trim_heap();
+        if all {
+            crate::window::rest::maybe_trim_heap_hidden();
+        } else {
+            crate::window::rest::maybe_trim_heap();
+        }
     }
 
     /// Clears a stale `Cover::System` on macOS (for example after a missed or delayed

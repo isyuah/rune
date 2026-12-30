@@ -782,3 +782,12 @@ pub fn pipeline_cache_enabled() -> bool {
 pub fn choose_pipeline_cache(enabled: bool) -> bool {
     PIPELINE_CACHE_ENABLED.swap(enabled, std::sync::atomic::Ordering::AcqRel) != enabled
 }
+
+/// Sets a stable process-wide app identity for persistent on-disk pipeline caches, decoupling
+/// the cache key from the executable path across versioned upgrades or relocated binaries.
+pub fn set_pipeline_cache_app_id(id: &str) {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    vulkan_cache::fingerprint::set_app_identity(id);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let _ = id;
+}

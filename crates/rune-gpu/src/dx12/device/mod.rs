@@ -102,14 +102,17 @@ impl Dx12Device {
 
     pub fn destroy(&self) {
         self.sync.trim_unused();
+        self.allocator.trim_unused();
         self.root_signatures.trim_unused();
         self.error_hub.destroy();
     }
 
     /// Drops idle pooled command allocators, closed command lists, excess recycled upload slabs,
-    /// and expired cached root-signature entries without touching in-flight GPU submissions.
+    /// empty placed `DEFAULT` heaps, and expired cached root-signature entries without touching
+    /// in-flight GPU submissions.
     pub fn trim_unused(&self) {
         self.sync.trim_unused();
+        self.allocator.trim_unused();
         self.root_signatures.trim_unused();
     }
 

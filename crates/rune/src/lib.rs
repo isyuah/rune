@@ -819,7 +819,8 @@ pub use render::{
     GpuResourceKind, GpuResourceUsage, MAX_BACKDROP_BLURS, PrewarmEffects, RenderTier,
     RendererKind, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
     prewarm_gpu_with, set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
-    set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache, shutdown_gpu, warm_gpu,
+    set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache, set_pipeline_cache_app_id,
+    shutdown_gpu, warm_gpu,
     warm_gpu_cache, warm_gpu_with,
 };
 #[cfg(feature = "full-runtime")]

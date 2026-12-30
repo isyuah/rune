@@ -163,6 +163,14 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Sets a stable process-wide app identity for Rune's persistent on-disk pipeline cache so
+    /// upgraded or relocated binaries reuse the same compiled DX12/Vulkan/Metal pipeline cache
+    /// (see [`crate::set_pipeline_cache_app_id`]).
+    pub fn pipeline_cache_app_id(self, id: &str) -> Self {
+        crate::render::set_pipeline_cache_app_id(id);
+        self
+    }
+
     /// Sets or clears the process-wide GPU texture residency budget for images loaded through
     /// [`crate::ImageCache`] (forwarding to [`crate::ImageCache::set_gpu_budget`]).
     ///

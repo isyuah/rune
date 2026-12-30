@@ -398,7 +398,7 @@ pub use pipelines::cache::{
 pub use pipelines::vulkan_cache::{
     set_android_vulkan_cache_dir, validate_cache_dir as validate_vulkan_cache_dir,
 };
-pub use pipelines::{choose_pipeline_cache, pipeline_cache_enabled};
+pub use pipelines::{choose_pipeline_cache, pipeline_cache_enabled, set_pipeline_cache_app_id};
 pub use renderer_kind::{BlurPolicy, RenderTier, RendererKind};
 pub use residency::{
     GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage, LedgerSummary,

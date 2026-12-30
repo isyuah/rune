@@ -45,6 +45,19 @@ fn env_cache_dir_override() -> Option<PathBuf> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+static EXPLICIT_APP_ID: OnceLock<Box<str>> = OnceLock::new();
+
+/// Sets a stable process-wide app identity for persistent pipeline caches (for example so
+/// auto-updated or relocated binaries reuse the same DX12/Vulkan/Metal pipeline cache).
+/// `RUNE_PIPELINE_CACHE_APP_ID`, when set, still takes precedence.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub fn set_app_identity(id: &str) {
+    if let Some(hashed) = resolve_app_identity_override(Some(id)) {
+        let _ = EXPLICIT_APP_ID.set(hashed);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(super) fn current_app_identity() -> Option<&'static str> {
     static APP_ID: OnceLock<Option<Box<str>>> = OnceLock::new();
     APP_ID
@@ -53,6 +66,9 @@ pub(super) fn current_app_identity() -> Option<&'static str> {
                 rune_core::env::var("RUNE_PIPELINE_CACHE_APP_ID").as_deref(),
             ) {
                 return Some(id);
+            }
+            if let Some(id) = EXPLICIT_APP_ID.get() {
+                return Some(id.clone());
             }
             let exe = std::env::current_exe().ok()?;
             let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);

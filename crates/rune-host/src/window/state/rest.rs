@@ -277,8 +277,8 @@ fn compute_rest_deadline(now: Instant, delay: Duration) -> Instant {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use super::heap_trim::{
-    maybe_trim_heap, maybe_trim_heap_post_compile, set_trim_c_heap as set_c_heap_trim_enabled,
-    set_trim_enabled as set_heap_trim_enabled,
+    maybe_trim_heap, maybe_trim_heap_hidden, maybe_trim_heap_post_compile,
+    set_trim_c_heap as set_c_heap_trim_enabled, set_trim_enabled as set_heap_trim_enabled,
 };
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub use super::heap_trim::note_active_frame_at;
