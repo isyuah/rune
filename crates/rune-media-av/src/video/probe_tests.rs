@@ -100,6 +100,7 @@ fn probe_media_accepts_all_media_source_conversions() {
     all(target_os = "macos", feature = "macos-media"),
     all(target_os = "ios", feature = "ios-media"),
     all(target_os = "windows", feature = "windows-media"),
+    target_os = "linux",
     target_os = "android"
 )))]
 #[test]
@@ -116,10 +117,10 @@ fn unsupported_platform_returns_clean_error() {
     assert!(!req_err.contains("super-secret-token"));
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media")))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "linux"))]
 struct TempFile(PathBuf);
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media")))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "linux"))]
 impl TempFile {
     fn new(ext: &str, bytes: &[u8]) -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -134,15 +135,50 @@ impl TempFile {
     }
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media")))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "linux"))]
 impl Drop for TempFile {
     fn drop(&mut self) {
         std::fs::remove_file(&self.0).ok();
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires GStreamer base and good plugins"]
+fn linux_probes_audio_from_disk_and_memory_without_a_player() {
+    let bytes = synthetic_pcm_wav(44_100, 4_410);
+    let wav = TempFile::new("wav", &bytes);
+    let stream = super::MediaStream::from_bytes(bytes.into(), "audio/wav", "wav");
+    for source in [MediaSource::from(wav.path()), MediaSource::Stream(stream)] {
+        let info = probe_media(source).expect("probe PCM WAV");
+        assert!((info.duration.unwrap() - 0.1).abs() < 0.001);
+        assert!(info.has_sound);
+        assert_eq!(info.natural_size, None);
+        assert_eq!(info.frame_duration, None);
+    }
+    let corrupt = TempFile::new("wav", b"invalid WAV");
+    assert!(MediaInfo::probe(corrupt.path()).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires GStreamer base, good and libav plugins"]
+fn linux_probes_video_with_and_without_audio() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures");
+    for (file, size, frame, sound) in [
+        ("rgbw.mp4", (64, 36), 0.25, false),
+        ("picture-inside-sound.mp4", (32, 32), 0.05, true),
+    ] {
+        let info = MediaInfo::probe(fixtures.join(file)).expect("probe video");
+        assert_eq!(info.natural_size, Some(size));
+        assert_eq!(info.frame_duration, Some(frame));
+        assert_eq!(info.has_sound, sound);
+        assert!(info.duration.is_some());
+    }
+}
+
 /// Builds a valid uncompressed 16-bit PCM mono `RIFF`/`WAVE` buffer of `frames` silent samples.
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media")))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), all(target_os = "ios", feature = "ios-media"), all(target_os = "windows", feature = "windows-media"), target_os = "linux"))]
 fn synthetic_pcm_wav(sample_rate: u32, frames: u32) -> Vec<u8> {
     let channels: u16 = 1;
     let bits_per_sample: u16 = 16;

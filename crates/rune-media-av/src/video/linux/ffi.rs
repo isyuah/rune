@@ -387,13 +387,17 @@ impl GstSampleRef {
         Ok(SampleUnpack::Frame { frame, caps, pts })
     }
 
+    /// Reads negotiated video metadata without mapping or copying frame pixels.
+    pub(super) fn video_caps(&self) -> Result<NegotiatedCaps, String> {
+        let (caps_ptr, _) = self.caps_and_buffer()?;
+        headless_caps(self.api, caps_ptr)
+    }
+
     /// Extracts the decoded video frame into CPU system memory (`ByteFrame`), used by headless
     /// `StillDecoder`.
     pub(super) fn unpack(&self, seek_target: Option<f64>) -> Result<(ByteFrame, NegotiatedCaps, Option<f64>), String> {
         let (caps_ptr, buf_ptr) = self.caps_and_buffer()?;
-        let ParsedSampleCaps::Ready { caps, .. } = parse_caps(self.api, caps_ptr)? else {
-            return Err("unexpected DMA_DRM caps on headless CPU decoder".into());
-        };
+        let caps = headless_caps(self.api, caps_ptr)?;
         // SAFETY: `buf_ptr` is a live `GstBuffer*` matching GStreamer 1.0's public struct layout.
         let (raw_pts, raw_dur) = unsafe {
             let buf = &*buf_ptr.cast::<GstBuffer>();
@@ -560,6 +564,13 @@ fn caps_has_dmabuf_feature(api: GstApi, caps_ptr: *const c_void) -> bool {
     }
     // SAFETY: `features` is non-null and feature name is NUL-terminated.
     unsafe { contains(features, c"memory:DMABuf".as_ptr()) != 0 }
+}
+
+fn headless_caps(api: GstApi, caps_ptr: *const c_void) -> Result<NegotiatedCaps, String> {
+    let ParsedSampleCaps::Ready { caps, .. } = parse_caps(api, caps_ptr)? else {
+        return Err("unexpected DMA_DRM caps on headless CPU decoder".into());
+    };
+    Ok(caps)
 }
 
 fn parse_caps(api: GstApi, caps_ptr: *const c_void) -> Result<ParsedSampleCaps, String> {

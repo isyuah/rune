@@ -1,0 +1,1 @@
+- Linux now supports `probe_media` and `MediaInfo::probe` through a silent GStreamer preroll for audio and video files, streams and URLs.

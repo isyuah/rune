@@ -49,6 +49,80 @@ fn poll_audio_duration(pipe: &GstPipeline) -> f64 {
     normalize_duration_ns(pipe.playbin().query_duration_ns())
 }
 
+fn preroll(
+    source: &MediaSource,
+    headers: &[(String, String)],
+    kind: Option<Kind>,
+) -> Result<(GstPipeline, Option<bool>), String> {
+    let api = gst_api()?;
+    let resolved = resolve_source_for_open(source, headers)?;
+    let local_seekable = is_local_seekable_source(&resolved);
+    drive_still_preroll(
+        STILL_TIMEOUT,
+        local_seekable,
+        rune_core::time::now,
+        |choice| {
+            let pipe = GstPipeline::build(
+                api, &resolved, headers, kind.unwrap_or(Kind::Video), true, choice,
+            )?;
+            if kind.is_none() {
+                // Probes have no caller-supplied track kind. Allow either stream to preroll.
+                pipe.playbin().set_arg(c"flags", c"video+audio");
+            }
+            if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
+                let mut msg = "failed to open media with GStreamer".to_owned();
+                while let Some(ev) = pipe.bus().pop() {
+                    if let BusEvent::Error { message, .. } = ev {
+                        msg = message;
+                        break;
+                    }
+                }
+                return Err(msg);
+            }
+            let used_playbin3 = pipe.used_playbin3;
+            Ok((pipe, used_playbin3))
+        },
+        |pipe| {
+            pipe.bus().timed_pop(POLL_NS).map(|ev| match ev {
+                BusEvent::AsyncDone => StillPrerollEvent::AsyncDone,
+                BusEvent::Error { message, .. } => StillPrerollEvent::Error(message),
+                BusEvent::StreamCollection { has_audio } => {
+                    StillPrerollEvent::StreamCollection { has_audio }
+                }
+                _ => StillPrerollEvent::Other,
+            })
+        },
+    )
+}
+
+pub(in crate::video) fn probe_info(
+    source: &MediaSource,
+    headers: &[(String, String)],
+) -> Result<super::super::MediaInfo, String> {
+    let (pipe, stream_has_audio) = preroll(source, headers, None)?;
+    let sound = pipe.detect_has_audio(Kind::Video, stream_has_audio);
+    // ASYNC_DONE means all attached sinks have prerolled. An unused video sink on
+    // an audio-only stream will never receive a sample, so poll without waiting.
+    let caps = pipe.appsink.as_ref()
+        .and_then(|sink| sink.appsink_try_pull_preroll(0))
+        .map(|sample| sample.video_caps())
+        .transpose()?;
+    if !sound && caps.is_none() {
+        return Err("GStreamer found no playable audio or video track".into());
+    }
+    let mut duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
+    if caps.is_none() && !duration.is_finite() {
+        duration = poll_audio_duration(&pipe);
+    }
+    let meta = Meta {
+        duration,
+        size: caps.as_ref().map(|c| (c.width, c.height)),
+        frame: caps.and_then(|c| c.frame_duration),
+        sound,
+    };
+    Ok(super::super::MediaInfo::from_meta(meta, rune_image::ColorGamut::Srgb))
+}
+
 /// Synchronous, silent GStreamer decoder for headless (`Clock::Virtual`) runs.
 pub(super) struct StillDecoder {
     pipe: GstPipeline,
@@ -62,40 +136,7 @@ impl StillDecoder {
         headers: &[(String, String)],
         kind: Kind,
     ) -> Result<(Option<Self>, Meta), String> {
-        let api = gst_api()?;
-        let resolved = resolve_source_for_open(source, headers)?;
-        let local_seekable = is_local_seekable_source(&resolved);
-        let (pipe, stream_has_audio) = drive_still_preroll(
-            STILL_TIMEOUT,
-            local_seekable,
-            rune_core::time::now,
-            |choice| {
-                let pipe = GstPipeline::build(api, &resolved, headers, kind, true, choice)?;
-                if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
-                    let mut msg = "failed to open media with GStreamer".to_owned();
-                    while let Some(ev) = pipe.bus().pop() {
-                        if let BusEvent::Error { message, .. } = ev {
-                            msg = message;
-                            break;
-                        }
-                    }
-                    return Err(msg);
-                }
-                let used_playbin3 = pipe.used_playbin3;
-                Ok((pipe, used_playbin3))
-            },
-            |pipe| {
-                pipe.bus().timed_pop(POLL_NS).map(|ev| match ev {
-                    BusEvent::AsyncDone => StillPrerollEvent::AsyncDone,
-                    BusEvent::Error { message, .. } => StillPrerollEvent::Error(message),
-                    BusEvent::StreamCollection { has_audio } => {
-                        StillPrerollEvent::StreamCollection { has_audio }
-                    }
-                    _ => StillPrerollEvent::Other,
-                })
-            },
-        )?;
-
+        let (pipe, stream_has_audio) = preroll(source, headers, Some(kind))?;
         let mut duration = normalize_duration_ns(pipe.playbin().query_duration_ns());
         let sound = pipe.detect_has_audio(kind, stream_has_audio);
         if kind == Kind::Audio {
